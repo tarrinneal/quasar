@@ -376,7 +376,33 @@ def github_api_get(url: str, accept: str = "application/vnd.github.v3+json") -> 
             if "json" in accept:
                 return json.loads(raw)
             return raw
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+            if body:
+                try:
+                    parsed_err = json.loads(body)
+                    if isinstance(parsed_err, dict) and parsed_err.get("message"):
+                        detail = str(parsed_err["message"]).strip()
+                except Exception:
+                    detail = body[:240]
+        except Exception:
+            pass
+        req_perms = ""
+        try:
+            if exc.headers:
+                req_perms = (
+                    exc.headers.get("X-Accepted-GitHub-Permissions")
+                    or exc.headers.get("X-Accepted-OAuth-Scopes")
+                    or ""
+                ).strip()
+        except Exception:
+            pass
+        if detail:
+            if exc.code == 403 and req_perms and "permission" not in detail.lower() and "scope" not in detail.lower() and "lifetime" not in detail.lower():
+                detail = f"{detail} (required: {req_perms})"
+            raise RuntimeError(f"GitHub API HTTP {exc.code}: {detail}") from exc
         raise
     except Exception:
         if "Authorization" in headers:

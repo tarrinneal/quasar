@@ -123,7 +123,7 @@ while [ $# -gt 0 ]; do
       fi
       ;;
     --repo|--workspace-dir)
-      REPO_DIR="$2"
+      REPO_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$2")"
       shift 2
       ;;
     --effort)
@@ -196,7 +196,7 @@ elif [ -n "${PR_URL}" ] || [ "${BRANCH_MODE}" = "1" ]; then
   FORCE_BOOL="false"
   if [ "${FORCE_NEW}" = "1" ]; then FORCE_BOOL="true"; fi
   python3 - "${URL}" "${PR_URL}" "${REPO_DIR}" "${BRANCH_NAME}" "${EFFORT}" "${CO_BOOL}" "${FORCE_BOOL}" <<'PY'
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 
 url, pr_url, repo_dir, branch, effort, co_str, force_str = sys.argv[1:8]
 
@@ -207,8 +207,24 @@ def post_json(endpoint, data):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8") or "{}")
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            err_obj = json.loads(body)
+            err_msg = err_obj.get("error") or body
+        except Exception:
+            err_msg = body or str(exc)
+        sys.stderr.write(f"❌ Quasar backend error (HTTP {exc.code}): {err_msg}\n")
+        sys.exit(1)
+    except Exception as exc:
+        sys.stderr.write(
+            f"❌ Failed to reach Quasar backend at {url}{endpoint}: {exc}\n"
+            f"   Check /tmp/quasar-standalone.log for server details.\n"
+        )
+        sys.exit(1)
 
 payload = {
     "prUrl": pr_url,

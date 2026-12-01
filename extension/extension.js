@@ -2345,9 +2345,11 @@ function loadInboxPayloadSync() {
   for (const rawIt of Object.values(rawItems)) {
     if (!rawIt || typeof rawIt !== 'object') continue;
     if (rawIt.openInQueue === false && rawIt.status !== 'ready') continue;
-    if (rawIt.dismissed) continue;
     const it = { ...rawIt };
     let st = String(it.status || 'queued');
+    if (rawIt.dismissed) {
+      st = 'deleted';
+    }
     const role = String(it.role || 'reviewer');
     const roles = getInboxItemRoles(it);
     const watchOn = roles.some((r) => isInboxRoleWatchEnabled(r, settings));
@@ -2821,16 +2823,69 @@ class InboxTreeProvider {
       }
 
       const erredItems = items.filter((i) => i.inboxGroup === 'queued' && Boolean(i.lastError));
-      if (erredItems.length > 0) {
-        const hasQuotaErr = erredItems.some(
+      const isItemGithubAuthErr = (i) =>
+        Boolean(
+          i &&
+            (i.lastErrorKind === 'github_auth' ||
+              /http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids/i.test(
+                String(i.lastError || '')
+              ))
+        );
+      const githubAuthErred = erredItems.filter(isItemGithubAuthErr);
+      const otherErred = erredItems.filter((i) => !isItemGithubAuthErr(i));
+
+      if (githubAuthErred.length === 0) {
+        this._lastPromptedItemGithubAuthError = '';
+      } else {
+        const sampleErr = String(githubAuthErred[0].lastError || '').trim();
+        const urlMatch = sampleErr.match(/https:\/\/github\.com\/[^\s"']+/i);
+        const ghUrl = urlMatch ? urlMatch[0] : '';
+        if (this._lastPromptedItemGithubAuthError !== sampleErr) {
+          this._lastPromptedItemGithubAuthError = sampleErr;
+          const actions = ghUrl
+            ? ['Update GitHub Token', 'Open GitHub Token Settings', 'Dismiss']
+            : ['Update GitHub Token', 'Dismiss'];
+          vscode.window
+            .showWarningMessage(`Quasar: ${sampleErr}`, ...actions)
+            .then((choice) => {
+              if (choice === 'Update GitHub Token') {
+                vscode.commands.executeCommand('quasar.configureGithubToken');
+              } else if (choice === 'Open GitHub Token Settings' && ghUrl) {
+                vscode.env.openExternal(vscode.Uri.parse(ghUrl));
+              }
+            });
+        }
+        const authBanner = new vscode.TreeItem(
+          `🔑 GitHub Token Rejected (${githubAuthErred.length} PR${githubAuthErred.length === 1 ? '' : 's'} blocked)`,
+          vscode.TreeItemCollapsibleState.None
+        );
+        authBanner.description = 'Click to update GitHub API key';
+        authBanner.iconPath = new vscode.ThemeIcon('key', new vscode.ThemeColor('charts.red'));
+        authBanner.tooltip = new vscode.MarkdownString(
+          `### 🔑 GitHub Token Policy / Auth Error\n\n` +
+            githubAuthErred
+              .slice(0, 5)
+              .map((i) => `- **${i.repo}#${i.number}**: ${i.lastError}`)
+              .join('\n') +
+            `\n\n*Click to update your GitHub Personal Access Token.*`
+        );
+        authBanner.command = {
+          command: 'quasar.configureGithubToken',
+          title: 'Update GitHub Personal Access Token',
+        };
+        roots.push(authBanner);
+      }
+
+      if (otherErred.length > 0) {
+        const hasQuotaErr = otherErred.some(
           (i) =>
             i.lastErrorKind === 'quota_exhausted' ||
-            /quota|token|exhausted/i.test(String(i.lastError || ''))
+            /quota|exhausted/i.test(String(i.lastError || ''))
         );
         const failBanner = new vscode.TreeItem(
           hasQuotaErr
-            ? `Out of Model Quota (${erredItems.length} PR${erredItems.length === 1 ? '' : 's'} paused)`
-            : `Background Review Issue (${erredItems.length} PR${erredItems.length === 1 ? '' : 's'})`,
+            ? `Out of Model Quota (${otherErred.length} PR${otherErred.length === 1 ? '' : 's'} paused)`
+            : `Background Review Issue (${otherErred.length} PR${otherErred.length === 1 ? '' : 's'})`,
           vscode.TreeItemCollapsibleState.None
         );
         failBanner.description = hasQuotaErr
@@ -2842,7 +2897,7 @@ class InboxTreeProvider {
         );
         failBanner.tooltip = new vscode.MarkdownString(
           `### ⚠️ Background Pre-Review Alert\n\n` +
-            erredItems
+            otherErred
               .slice(0, 5)
               .map((i) => `- **${i.repo}#${i.number}**: ${i.lastError}`)
               .join('\n') +
@@ -2854,6 +2909,23 @@ class InboxTreeProvider {
         };
         roots.push(failBanner);
       }
+
+      const appendPastReviewsGroup = (targetRoots, expandByDefault) => {
+        const pastReviews = listPastReviews();
+        if (pastReviews.length === 0) return;
+        const pastNode = new vscode.TreeItem(
+          `🕘 Past Reviews (${pastReviews.length})`,
+          expandByDefault
+            ? vscode.TreeItemCollapsibleState.Expanded
+            : vscode.TreeItemCollapsibleState.Collapsed
+        );
+        pastNode.description = 'Switch to any previous PR or branch review';
+        pastNode.iconPath = new vscode.ThemeIcon('history');
+        pastNode.contextValue = 'past-reviews-group';
+        pastNode.nodeType = 'past-reviews-root';
+        pastNode.pastReviews = pastReviews;
+        targetRoots.push(pastNode);
+      };
 
       if (items.length === 0) {
         const syncNowItem = new vscode.TreeItem(
@@ -2867,6 +2939,7 @@ class InboxTreeProvider {
           title: 'Sync GitHub PR Inbox Now',
         };
         roots.push(syncNowItem);
+        appendPastReviewsGroup(roots, true);
         return roots;
       }
 
@@ -2934,7 +3007,55 @@ class InboxTreeProvider {
         gNode.inboxGroupItems = gItems;
         roots.push(gNode);
       }
+      appendPastReviewsGroup(roots, false);
       return roots;
+    }
+
+    if (element.nodeType === 'past-reviews-root') {
+      const activeSession = loadActiveSession();
+      const currentId = activeSession ? getSessionArchiveId(activeSession) : null;
+      const pastReviews = element.pastReviews || listPastReviews();
+      return pastReviews.map((entry) => {
+        const s = entry.session || {};
+        const p = s.pr || {};
+        const isCurrent = Boolean(currentId && entry.id === currentId);
+        const label = p.number
+          ? `${isCurrent ? '● ' : ''}PR #${p.number}: ${p.title || entry.id}`
+          : `${isCurrent ? '● ' : ''}${p.title || `Branch: ${p.headRefName || entry.id}`}`;
+        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+        const dateStr = entry.updatedMs
+          ? new Date(entry.updatedMs).toLocaleDateString(undefined, {
+              month: 'short',
+              day: 'numeric',
+            })
+          : '';
+        item.description = `${p.repo || ''}${dateStr ? ` • ${dateStr}` : ''}${
+          isCurrent ? ' (Active)' : ''
+        }`;
+        item.iconPath = new vscode.ThemeIcon(
+          isCurrent ? 'pass-filled' : p.number ? 'git-pull-request' : 'git-branch'
+        );
+        const stopsCount = (s.chapters || []).reduce(
+          (acc, ch) => acc + ((ch.stops || []).length || 0),
+          0
+        );
+        const threadsCount = (s.threads || []).filter((t) => t.status !== 'dismissed').length;
+        item.tooltip = new vscode.MarkdownString(
+          `### 🕘 ${label}\n\n` +
+            `**Repo**: \`${p.owner ? `${p.owner}/` : ''}${p.repo || 'local'}\`  |  ` +
+            `**Tour Stops**: ${stopsCount}  |  **Comments**: ${threadsCount}\n\n` +
+            (s.cliffsNotes && s.cliffsNotes.tldr ? `${s.cliffsNotes.tldr}\n\n` : '') +
+            `*Click to load this review session into the current window.*`
+        );
+        item.contextValue = 'past-review-item';
+        item.pastReviewEntry = entry;
+        item.command = {
+          command: 'quasar.switchPastReview',
+          title: 'Load Past Review Session',
+          arguments: [entry],
+        };
+        return item;
+      });
     }
 
     if (element.inboxGroupItems) {
@@ -3281,52 +3402,6 @@ class CliffsNotesTreeProvider {
 
   getChildren(element) {
     const session = loadActiveSession();
-    const pastReviews = listPastReviews();
-
-    if (element && element.nodeType === 'past-reviews-root') {
-      const currentId = session ? getSessionArchiveId(session) : null;
-      return (element.pastReviews || pastReviews).map((entry) => {
-        const s = entry.session || {};
-        const p = s.pr || {};
-        const isCurrent = Boolean(currentId && entry.id === currentId);
-        const label = p.number
-          ? `${isCurrent ? '● ' : ''}PR #${p.number}: ${p.title || entry.id}`
-          : `${isCurrent ? '● ' : ''}${p.title || `Branch: ${p.headRefName || entry.id}`}`;
-        const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-        const dateStr = entry.updatedMs
-          ? new Date(entry.updatedMs).toLocaleDateString(undefined, {
-              month: 'short',
-              day: 'numeric',
-            })
-          : '';
-        item.description = `${p.repo || ''}${dateStr ? ` • ${dateStr}` : ''}${
-          isCurrent ? ' (Active)' : ''
-        }`;
-        item.iconPath = new vscode.ThemeIcon(
-          isCurrent ? 'pass-filled' : p.number ? 'git-pull-request' : 'git-branch'
-        );
-        const stopsCount = (s.chapters || []).reduce(
-          (acc, ch) => acc + ((ch.stops || []).length || 0),
-          0
-        );
-        const threadsCount = (s.threads || []).filter((t) => t.status !== 'dismissed').length;
-        item.tooltip = new vscode.MarkdownString(
-          `### 🕘 ${label}\n\n` +
-            `**Repo**: \`${p.owner ? `${p.owner}/` : ''}${p.repo || 'local'}\`  |  ` +
-            `**Tour Stops**: ${stopsCount}  |  **Comments**: ${threadsCount}\n\n` +
-            (s.cliffsNotes && s.cliffsNotes.tldr ? `${s.cliffsNotes.tldr}\n\n` : '') +
-            `*Click to load this review session into the current window.*`
-        );
-        item.contextValue = 'past-review-item';
-        item.pastReviewEntry = entry;
-        item.command = {
-          command: 'quasar.switchPastReview',
-          title: 'Load Past Review Session',
-          arguments: [entry],
-        };
-        return item;
-      });
-    }
 
     if (!session) {
       const defaultEffort = getDefaultEffortLevel();
@@ -3382,19 +3457,7 @@ class CliffsNotesTreeProvider {
       };
       tutorialItem.iconPath = new vscode.ThemeIcon('mortar-board');
 
-      const emptyRootItems = [prItem, branchItem, effortItem, tutorialItem];
-      if (pastReviews.length > 0) {
-        const pastNode = new vscode.TreeItem(
-          `Past Reviews (${pastReviews.length})`,
-          vscode.TreeItemCollapsibleState.Expanded
-        );
-        pastNode.iconPath = new vscode.ThemeIcon('history');
-        pastNode.contextValue = 'past-reviews-group';
-        pastNode.nodeType = 'past-reviews-root';
-        pastNode.pastReviews = pastReviews;
-        emptyRootItems.push(pastNode);
-      }
-      return emptyRootItems;
+      return [prItem, branchItem, effortItem, tutorialItem];
     }
 
     if (!element) {
@@ -3559,19 +3622,6 @@ class CliffsNotesTreeProvider {
         chItem.nodeType = 'chapter';
         chItem.chapterData = ch;
         rootItems.push(chItem);
-      }
-
-      if (pastReviews.length > 0) {
-        const pastNode = new vscode.TreeItem(
-          `Past Reviews (${pastReviews.length})`,
-          vscode.TreeItemCollapsibleState.Collapsed
-        );
-        pastNode.description = 'Switch to any previous PR or branch review';
-        pastNode.iconPath = new vscode.ThemeIcon('history');
-        pastNode.contextValue = 'past-reviews-group';
-        pastNode.nodeType = 'past-reviews-root';
-        pastNode.pastReviews = pastReviews;
-        rootItems.push(pastNode);
       }
 
       const closeNode = new vscode.TreeItem(

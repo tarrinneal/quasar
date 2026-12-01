@@ -2173,13 +2173,16 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             <span class="q-badge">Daily Cap: ${esc(dayCapLabel)}</span>
             <span class="q-badge">Concurrency: ${cfg.maxConcurrency || 1}</span>
           </div>
-          ${inbox.lastSyncError ? (() => {
-            const isAuthErr = inbox.lastSyncErrorKind === 'github_auth_401' || inbox.lastSyncErrorKind === 'github_auth_missing' || /401|unauthorized|bad credentials|token|authentication failed/i.test(String(inbox.lastSyncError || ''));
+          ${(() => {
+            const itemAuthErr = (inbox.items || []).find((it) => it.inboxGroup === 'queued' && it.lastError && (it.lastErrorKind === 'github_auth' || /http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids/i.test(String(it.lastError || ''))));
+            const bannerMsg = inbox.lastSyncError || (itemAuthErr ? itemAuthErr.lastError : '');
+            if (!bannerMsg) return '';
+            const isAuthErr = Boolean(itemAuthErr) || inbox.lastSyncErrorKind === 'github_auth_401' || inbox.lastSyncErrorKind === 'github_auth_missing' || /401|403|unauthorized|forbidden|bad credentials|token|enterprise forbids|authentication failed/i.test(String(bannerMsg));
             return `<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded p-2.5">
-              <span>⚠️ ${esc(inbox.lastSyncError)}</span>
-              ${isAuthErr ? `<button class="q-btn q-btn-primary text-xs" onclick="openTokenModal()">🔑 Update GitHub Token</button>` : ''}
+              <span>⚠️ ${esc(bannerMsg)}</span>
+              ${isAuthErr ? `<button class="q-btn q-btn-primary text-xs" onclick="openTokenModal(${JSON.stringify(String(bannerMsg))})">🔑 Update GitHub Token</button>` : ''}
             </div>`;
-          })() : ''}
+          })()}
         </div>
         ${groupsHtml || `<div class="q-card p-6 text-center text-xs text-[var(--q-muted)]">No open PRs in your Inbox yet. Click <b>🔄 Sync Queue (0 Tokens)</b> to pull your GitHub review queue, or <b>⚙️ Settings & Auto-Review Flags</b> to configure watched sources.</div>`}
       `;
@@ -3874,6 +3877,16 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
+        try:
+            self._handle_POST()
+        except Exception as exc:
+            sys.stderr.write(f"[quasar-web] Unhandled POST error on {self.path}: {exc}\n")
+            try:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            except Exception:
+                pass
+
+    def _handle_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         pathname = parsed.path
         data = self._read_json()
@@ -4649,6 +4662,8 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
             else:
                 cmd.extend(["--branch", branch_name or "HEAD", "--repo-dir", repo_dir])
 
+            ctx_out: Dict[str, Any] = {}
+            collect_err = ""
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 if proc.returncode == 0 and (proc.stdout or "").strip():
@@ -4664,8 +4679,22 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
                             },
                         )
                         return
-            except Exception:
+                elif proc.returncode != 0:
+                    raw_err = (proc.stderr or proc.stdout or "collect_pr_context.py failed").strip()
+                    lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+                    collect_err = lines[-1] if (lines and raw_err.startswith("Traceback")) else raw_err
+                    sys.stderr.write(f"[quasar-web] collect_pr_context failed (rc={proc.returncode}): {collect_err}\n")
+            except Exception as exc:
+                collect_err = str(exc)
                 ctx_out = {}
+
+            if collect_err and re.search(
+                r"http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids",
+                collect_err,
+                re.I,
+            ):
+                self._send_json(400, {"ok": False, "error": collect_err})
+                return
 
             mode_str = " (comments only)" if comments_only else ""
             is_inc_ctx = isinstance(ctx_out, dict) and bool(ctx_out.get("is_incremental"))

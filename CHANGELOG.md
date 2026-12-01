@@ -2,6 +2,24 @@
 
 All notable changes to **Quasar** are documented in this file.
 
+## [1.8.2] - 2026-12-01
+
+### Changed
+- **Moved `Past Reviews` to Top Sidebar Section (`PR Inbox & Auto-Review`)**:
+  - Moved the **`🕘 Past Reviews`** tree group (including its inline Delete, Manage Saved Reviews, and Open PR in Browser context menus) from **CliffsNotes & Reading Tour** (`quasar.cliffsNotesTree`) to the top **PR Inbox & Auto-Review** section (`quasar.inboxTree`) so all PR/session switching lives in one place.
+
+### Fixed
+- **Fix `RemoteDisconnected` Crash in `/api/start-review` & Relative `--repo .` Resolution (`server.py`, `bin/quasar`)**:
+  - Initialized `ctx_out = {}` before running `collect_pr_context.py` in `server.py` (`/api/start-review`) so a non-zero exit from `collect_pr_context.py` no longer raises an uncaught `UnboundLocalError` that closes the HTTP socket without a response (`http.client.RemoteDisconnected`), and surfaced GitHub `401`/`403` collector errors cleanly as JSON.
+  - Wrapped `do_POST` in a top-level exception handler returning HTTP `500` JSON instead of dropping connections silently.
+  - Updated `bin/quasar` to resolve relative `--repo` / `--workspace-dir` paths (like `--repo .`) to absolute paths before sending them to the background daemon, raised the `/api/start-review` request timeout from `20s` to `90s`, and printed clean error messages instead of raw Python tracebacks.
+- **Dismissed Open PRs Now Visible Under `🗑️ Deleted Reviews` for Easy Restore**:
+  - Fixed `extension.js` (`loadInboxPayload`) and `inbox_watcher.py` (`build_inbox_payload`) skipping open PRs with `dismissed: true` before grouping into `deleted`, so dismissed/deleted open PRs always appear under **`🗑️ Deleted Reviews (Re-Queue or Re-Review)`** where they can be restored anytime (while remaining excluded from automatic background reviews).
+- **Surface Exact GitHub API `403`/`401` Error Messages & Prompt for New Token**:
+  - Updated `collect_pr_context.py` (`github_api_get`) to parse and include GitHub's JSON `message` on HTTP errors (e.g. enterprise fine-grained PAT lifetime policies or SAML SSO URLs) instead of raising an opaque `HTTP Error 403: Forbidden`.
+  - Updated `inbox_watcher.py` (`run_precompute_for_item`) to extract the actual exception line from `collect_pr_context.py` tracebacks instead of truncating the `Traceback (most recent call last):` header, and to refresh `lastErrorAt` and `lastErrorKind` (`github_auth` / `collect_error`).
+  - Updated VS Code (`extension.js`), Quasar Web (`server.py`), and Flutter Web/Desktop (`quasar_models.dart`, `inbox_view.dart`, `main.dart`) so PR-level `github_auth` (`401`/`403`/org-policy) errors show the exact GitHub reason, stop getting misclassified as model quota errors, and prompt directly for a new GitHub token (with a direct link to GitHub's token settings URL when provided by GitHub).
+
 ## [1.8.1] - 2026-11-30
 
 ### Changed

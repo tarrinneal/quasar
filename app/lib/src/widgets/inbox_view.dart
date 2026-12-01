@@ -885,7 +885,7 @@ class InboxView extends StatelessWidget {
                   ),
                 ),
               ],
-              if (inbox.lastSyncError.isNotEmpty) ...<Widget>[
+              if (inbox.effectiveSyncOrAuthError.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 10,
@@ -893,7 +893,7 @@ class InboxView extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
                     Text(
-                      '⚠️ ${inbox.lastSyncError}',
+                      '⚠️ ${inbox.effectiveSyncOrAuthError}',
                       style: const TextStyle(
                         fontSize: 12,
                         color: Color(0xFFE3B341),

@@ -417,16 +417,35 @@ class InboxPayload {
   final String lastSyncErrorKind;
   final List<InboxItem> items;
 
+  String get githubAuthItemError {
+    for (final InboxItem it in items) {
+      if (it.inboxGroup != 'queued' || it.lastError.isEmpty) continue;
+      if (it.lastErrorKind == 'github_auth' ||
+          RegExp(
+            r'http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids',
+            caseSensitive: false,
+          ).hasMatch(it.lastError)) {
+        return it.lastError;
+      }
+    }
+    return '';
+  }
+
+  String get effectiveSyncOrAuthError =>
+      lastSyncError.isNotEmpty ? lastSyncError : githubAuthItemError;
+
   bool get isGithubAuthError {
-    if (lastSyncError.isEmpty) return false;
+    final String msg = effectiveSyncOrAuthError;
+    if (msg.isEmpty) return false;
     if (lastSyncErrorKind == 'github_auth_401' ||
-        lastSyncErrorKind == 'github_auth_missing') {
+        lastSyncErrorKind == 'github_auth_missing' ||
+        githubAuthItemError.isNotEmpty) {
       return true;
     }
     return RegExp(
-      r'401|unauthorized|bad credentials|token|authentication failed',
+      r'401|403|unauthorized|forbidden|bad credentials|token|enterprise forbids|authentication failed',
       caseSensitive: false,
-    ).hasMatch(lastSyncError);
+    ).hasMatch(msg);
   }
   final List<CliModelOption> availableModels;
   final List<String> availableAgents;

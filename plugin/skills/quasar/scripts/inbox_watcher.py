@@ -2491,17 +2491,27 @@ def run_precompute_for_item(
     try:
         c_proc = subprocess.run(collect_cmd, env=env, capture_output=True, text=True, timeout=90)
         if c_proc.returncode != 0:
-            raise RuntimeError((c_proc.stderr or c_proc.stdout or "collect_pr_context.py failed").strip())
+            raw_err = (c_proc.stderr or c_proc.stdout or "collect_pr_context.py failed").strip()
+            lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+            concise_err = lines[-1] if (lines and raw_err.startswith("Traceback")) else raw_err
+            raise RuntimeError(concise_err)
         ctx_out = json.loads(c_proc.stdout or "{}")
     except Exception as exc:
         if has_prior_backup and os.path.isfile(prior_backup_path):
             shutil.copy2(prior_backup_path, session_file)
+        err_str = str(exc).strip()
+        is_auth_policy = bool(
+            re.search(r"http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids", err_str, re.I)
+        )
         st = load_inbox_state()
         if item_id in st.get("items", {}):
-            st["items"][item_id]["status"] = "queued"
-            st["items"][item_id]["lastError"] = str(exc)[:300]
+            it_err = st["items"][item_id]
+            it_err["status"] = "queued"
+            it_err["lastError"] = err_str[:400]
+            it_err["lastErrorAt"] = _now_iso()
+            it_err["lastErrorKind"] = "github_auth" if is_auth_policy else "collect_error"
             save_inbox_state(st)
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": err_str}
 
     # Guard: verify the freshly collected PR/CL is still open before invoking `agy` (covers Gerrit & unauthenticated GitHub PRs)
     if count_against_daily_budget:
@@ -3426,10 +3436,10 @@ def build_inbox_payload() -> Dict[str, Any]:
     for _, raw_item in (state.get("items") or {}).items():
         if not raw_item.get("openInQueue", True) and raw_item.get("status") != "ready":
             continue
-        if raw_item.get("dismissed"):
-            continue
         it = dict(raw_item)
         status = str(it.get("status") or "queued")
+        if raw_item.get("dismissed"):
+            status = "deleted"
         role = str(it.get("role") or "reviewer")
         if status != "ready" and status != "analyzing" and not is_item_watch_enabled(it, settings) and not it.get("manualAutoReviewQueued"):
             continue

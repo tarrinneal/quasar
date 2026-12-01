@@ -1801,7 +1801,7 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
     return InboxView(
       inbox: inbox,
       onConfigureGithubToken: () => _showGithubTokenDialog(
-        reason: inbox.isGithubAuthError ? inbox.lastSyncError : null,
+        reason: inbox.isGithubAuthError ? inbox.effectiveSyncOrAuthError : null,
       ),
       onSyncNow: () async {
         try {
