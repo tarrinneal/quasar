@@ -15,7 +15,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from collect_pr_context import (
     REVIEW_STATE_DIR,
@@ -30,6 +30,7 @@ from collect_pr_context import (
     render_cliffs_notes_markdown,
     resolve_target_window,
     sanitize_mermaid_diagram,
+    sync_top_level_comments_file,
 )
 
 
@@ -155,6 +156,10 @@ def _apply_triage_to_existing_thread(
         )
 
     left_tag = triage["triageLeftTag"]
+    if not override and (thread.get("needsAiTriage") or thread.get("triageStatus") == "untriaged"):
+        return thread
+
+    thread.pop("needsAiTriage", None)
     thread.update(
         {
             "triageStatus": triage["triageStatus"],
@@ -898,12 +903,77 @@ def apply_incremental_merge(
     return merged
 
 
+def apply_triage_only(existing: Dict[str, Any], payload: Any) -> Tuple[Dict[str, Any], int]:
+    """Updates ONLY `existingCommentAssessments` on matching `github_existing` threads
+    in `existing`, preserving all CliffsNotes, chapters, and staged/dismissed comments.
+    """
+    session = dict(existing)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    session["updatedAt"] = now_iso
+    pr = session.get("pr") or {}
+    pr_author = str(pr.get("author") or "")
+    is_owned = pr.get("isOwnedByUser") is not False
+    head_root = str(session.get("headSnapshotRoot") or "")
+    base_root = str(session.get("baseSnapshotRoot") or "")
+    repo_dir = str(session.get("repoDir") or "")
+
+    raw_assessments = (
+        payload
+        if isinstance(payload, list)
+        else (
+            payload.get("existingCommentAssessments")
+            or payload.get("existing_comment_assessments")
+            or payload.get("assessments")
+            or []
+        )
+        if isinstance(payload, dict)
+        else []
+    )
+    assessments_by_id: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_assessments, dict):
+        for k, v in raw_assessments.items():
+            if isinstance(v, dict):
+                assessments_by_id[str(k)] = v
+    elif isinstance(raw_assessments, list):
+        for item in raw_assessments:
+            if isinstance(item, dict):
+                aid = item.get("id") or item.get("threadId") or item.get("thread_id")
+                if aid:
+                    assessments_by_id[str(aid)] = item
+
+    updated_count = 0
+    new_threads: List[Dict[str, Any]] = []
+    for t in session.get("threads") or []:
+        tid = str(t.get("id") or "")
+        if t.get("kind") == "github_existing" and tid in assessments_by_id:
+            t_upd = _apply_triage_to_existing_thread(
+                t,
+                assessments_by_id[tid],
+                pr_author,
+                now_iso,
+                is_owned=is_owned,
+                head_root=head_root,
+                base_root=base_root,
+                repo_dir=repo_dir,
+            )
+            t_upd.pop("needsAiTriage", None)
+            new_threads.append(t_upd)
+            updated_count += 1
+        else:
+            new_threads.append(t)
+
+    session["threads"] = new_threads
+    sync_top_level_comments_file(session)
+    return session, updated_count
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Publish synthesized Quasar session.")
     parser.add_argument("--input", required=True, help="Path to JSON file with synthesized CliffsNotes & findings")
     parser.add_argument("--workspace-dir", default=None, help="Window workspace directory that owns this Quasar session")
     parser.add_argument("--session-dir", default=None, help="Isolated session staging directory (used by background Inbox watcher)")
     parser.add_argument("--comments-only", action="store_true", help="Publish in Comments-Only mode (skip study guide & reading tour)")
+    parser.add_argument("--apply-triage", action="store_true", help="Apply ONLY existingCommentAssessments to github_existing threads without touching chapters or staged comments")
     parser.add_argument("--artifact-out", help="Optional path to also copy the generated cliffs_notes.md")
     args = parser.parse_args()
 
@@ -940,6 +1010,31 @@ def main() -> None:
                 payload["windowPid"] = sibling_ctx["window_pid"]
         except Exception:
             pass
+
+    if args.apply_triage:
+        if not existing:
+            print(json.dumps({"ok": False, "error": f"No active session found at {active_session_path}"}))
+            sys.exit(1)
+        merged, triaged_count = apply_triage_only(existing, payload)
+        md_content = render_cliffs_notes_markdown(merged)
+        with open(active_session_path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=2)
+        with open(cliffs_notes_md_path, "w", encoding="utf-8") as f:
+            f.write(md_content)
+        archive_review_session(merged, md_content)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "status": "triaged",
+                    "triagedCount": triaged_count,
+                    "sessionId": merged.get("sessionId"),
+                    "activeSessionPath": active_session_path,
+                },
+                indent=2,
+            )
+        )
+        return
 
     merged = merge_session(existing, payload)
 

@@ -88,6 +88,7 @@ class InboxSettings {
     this.cliAgent = '',
     required this.pollIntervalMinutes,
     this.reviewTimeoutMinutes = 60,
+    this.readySortMode = 'priority_blocking',
     required this.maxConcurrency,
     required this.maxReviewsPerCycle,
     required this.maxReviewsPerDay,
@@ -160,6 +161,7 @@ class InboxSettings {
           (json['pollIntervalMinutes'] as num?)?.toInt() ?? 15,
       reviewTimeoutMinutes:
           (json['reviewTimeoutMinutes'] as num?)?.toInt() ?? 60,
+      readySortMode: '${json['readySortMode'] ?? 'priority_blocking'}',
       maxConcurrency: (json['maxConcurrency'] as num?)?.toInt() ?? 1,
       maxReviewsPerCycle: (json['maxReviewsPerCycle'] as num?)?.toInt() ?? 1,
       maxReviewsPerDay: (json['maxReviewsPerDay'] as num?)?.toInt() ?? 6,
@@ -201,6 +203,7 @@ class InboxSettings {
   final String cliAgent;
   final int pollIntervalMinutes;
   final int reviewTimeoutMinutes;
+  final String readySortMode;
   final int maxConcurrency;
   final int maxReviewsPerCycle;
   final int maxReviewsPerDay;
@@ -437,13 +440,18 @@ class InboxPayload {
   bool get isGithubAuthError {
     final String msg = effectiveSyncOrAuthError;
     if (msg.isEmpty) return false;
+    if (lastSyncErrorKind == 'rate_limit' ||
+        RegExp(r'rate[- ]limit', caseSensitive: false).hasMatch(msg)) {
+      return false;
+    }
     if (lastSyncErrorKind == 'github_auth_401' ||
+        lastSyncErrorKind == 'github_auth_403' ||
         lastSyncErrorKind == 'github_auth_missing' ||
         githubAuthItemError.isNotEmpty) {
       return true;
     }
     return RegExp(
-      r'401|403|unauthorized|forbidden|bad credentials|token|enterprise forbids|authentication failed',
+      r'401|403|unauthorized|forbidden|bad credentials|saml sso|token|enterprise forbids|authentication failed',
       caseSensitive: false,
     ).hasMatch(msg);
   }
@@ -1043,6 +1051,7 @@ class ReviewThread {
     required this.whatIsNotDone,
     required this.whatShouldBeDone,
     required this.recommendedForFix,
+    this.needsAiTriage = false,
     required this.selectedForFix,
     required this.fixStatus,
     required this.fixedSummary,
@@ -1094,6 +1103,7 @@ class ReviewThread {
       whatIsNotDone: '${json['whatIsNotDone'] ?? ''}',
       whatShouldBeDone: '${json['whatShouldBeDone'] ?? ''}',
       recommendedForFix: json['recommendedForFix'] == true,
+      needsAiTriage: json['needsAiTriage'] == true,
       selectedForFix: json['selectedForFix'] == true,
       fixStatus: '${json['fixStatus'] ?? ''}',
       fixedSummary: '${json['fixedSummary'] ?? ''}',
@@ -1136,6 +1146,7 @@ class ReviewThread {
   final String whatIsNotDone;
   final String whatShouldBeDone;
   final bool recommendedForFix;
+  final bool needsAiTriage;
   final bool selectedForFix;
   final String fixStatus;
   final String fixedSummary;
@@ -1146,6 +1157,12 @@ class ReviewThread {
   final List<ThreadMessage> messages;
 
   bool get isGithubExisting => kind == 'github_existing';
+  bool get isUntriagedGithub =>
+      isGithubExisting &&
+      !isFixed &&
+      (needsAiTriage ||
+          triageStatus == 'untriaged' ||
+          whatIsDone.trim() == 'Posted on PR timeline.');
   bool get isStaged => status == 'staged';
   bool get isUncertain => status == 'uncertain';
   bool get isFixed => status == 'fixed';

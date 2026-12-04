@@ -2177,7 +2177,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             const itemAuthErr = (inbox.items || []).find((it) => it.inboxGroup === 'queued' && it.lastError && (it.lastErrorKind === 'github_auth' || /http 401|http 403|unauthorized|forbidden|bad credentials|personal access token|enterprise forbids/i.test(String(it.lastError || ''))));
             const bannerMsg = inbox.lastSyncError || (itemAuthErr ? itemAuthErr.lastError : '');
             if (!bannerMsg) return '';
-            const isAuthErr = Boolean(itemAuthErr) || inbox.lastSyncErrorKind === 'github_auth_401' || inbox.lastSyncErrorKind === 'github_auth_missing' || /401|403|unauthorized|forbidden|bad credentials|token|enterprise forbids|authentication failed/i.test(String(bannerMsg));
+            const isRateLimit = inbox.lastSyncErrorKind === 'rate_limit' || /rate[- ]limit/i.test(String(bannerMsg));
+            const isAuthErr = !isRateLimit && (Boolean(itemAuthErr) || inbox.lastSyncErrorKind === 'github_auth_401' || inbox.lastSyncErrorKind === 'github_auth_403' || inbox.lastSyncErrorKind === 'github_auth_missing' || /401|403|unauthorized|forbidden|bad credentials|saml sso|token|enterprise forbids|authentication failed/i.test(String(bannerMsg)));
             return `<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded p-2.5">
               <span>⚠️ ${esc(bannerMsg)}</span>
               ${isAuthErr ? `<button class="q-btn q-btn-primary text-xs" onclick="openTokenModal(${JSON.stringify(String(bannerMsg))})">🔑 Update GitHub Token</button>` : ''}
@@ -2400,6 +2401,14 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <input id="inbTimeout" type="number" min="5" max="240" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2" value="${cfg.reviewTimeoutMinutes ?? 60}" />
             </div>
           </div>
+          <div>
+            <label class="block font-semibold mb-1">Ready Reviews Sort Order</label>
+            <select id="inbReadySort" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2">
+              <option value="priority_blocking" ${(cfg.readySortMode || 'priority_blocking') === 'priority_blocking' ? 'selected' : ''}>🔴 Priority — Blocking First (Role → Unread → Blocking → Recent)</option>
+              <option value="quick_wins" ${cfg.readySortMode === 'quick_wins' ? 'selected' : ''}>⚡ Quick Wins — Smallest / Cleanest First (Role → Unread → Clean → Size)</option>
+              <option value="recent" ${cfg.readySortMode === 'recent' ? 'selected' : ''}>🕒 Most Recently Updated</option>
+            </select>
+          </div>
           <label class="flex items-center gap-2"><input id="inbRestrict" type="checkbox" ${cfg.restrictToWatchedRepos ? 'checked' : ''} /> <span>Restrict <code>@me</code> queries only to Watched Repos above</span></label>
           <label class="flex items-center gap-2"><input id="inbDrafts" type="checkbox" ${cfg.includeDrafts ? 'checked' : ''} /> <span>Include Draft PRs</span></label>
           <label class="flex items-center gap-2"><input id="inbCommentsOnly" type="checkbox" ${cfg.commentsOnly ? 'checked' : ''} /> <span>Comments-Only format (skip Study Guide & Tour)</span></label>
@@ -2417,6 +2426,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         effort: document.getElementById('inbEffort')?.value || 'high',
         pollIntervalMinutes: Number(document.getElementById('inbPoll')?.value || 15),
         reviewTimeoutMinutes: Number(document.getElementById('inbTimeout')?.value || 60),
+        readySortMode: document.getElementById('inbReadySort')?.value || 'priority_blocking',
         maxReviewsPerCycle: Number(document.getElementById('inbMaxCycle')?.value ?? 1),
         maxReviewsPerDay: Number(document.getElementById('inbMaxDay')?.value ?? 6),
         maxConcurrency: Number(document.getElementById('inbConc')?.value || 1),
@@ -2703,7 +2713,12 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         ? `<span class="q-badge text-purple-200 border-purple-400/40" title="Suggested by ${esc(srcAgents.join(', '))}">🤖 ${esc(srcAgents.join(', '))}</span>`
         : '';
 
-      const showFixBtn = t.status !== 'fixed' && (!isExistingGh || t.selectedForFix || t.triageStatus !== 'addressed_or_refuted');
+      const isUntriagedGh = isExistingGh && t.status !== 'fixed' && (
+        Boolean(t.needsAiTriage) ||
+        t.triageStatus === 'untriaged' ||
+        String(t.whatIsDone || '').trim() === 'Posted on PR timeline.'
+      );
+      const showFixBtn = t.status !== 'fixed' && !isUntriagedGh && (!isExistingGh || t.selectedForFix || t.triageStatus !== 'addressed_or_refuted');
       const whatDone = t.whatIsDone || (t.triageStatus === 'addressed_or_refuted' ? (t.triageSummary || 'Already addressed in code or thread.') : 'Checked against current HEAD code.');
       const whatNotDone = t.whatIsNotDone || (t.triageStatus === 'addressed_or_refuted' ? 'None — comment has been addressed.' : (t.triageSummary || 'See comment details.'));
       const whatShould = t.whatShouldBeDone || (t.triageStatus === 'addressed_or_refuted' ? 'No code changes needed.' : 'Inspect and update or reply.');
@@ -2741,13 +2756,14 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           ${(!isExistingGh && t.whyItMatters) ? `<div class="text-xs text-[var(--q-muted)]"><b>Why it matters:</b> ${esc(t.whyItMatters)}</div>` : ''}
           <div class="text-xs whitespace-pre-wrap leading-relaxed">${esc(t.draftComment || '')}</div>
           ${t.suggestion ? `<pre class="text-[11px] bg-black/40 border border-[var(--q-border)] rounded p-2.5 overflow-x-auto"><code>${esc(t.suggestion)}</code></pre>` : ''}
-          ${(isExistingGh && t.status !== 'fixed') ? `
+          ${(isExistingGh && t.status !== 'fixed' && !isUntriagedGh) ? `
             <div class="p-2.5 rounded border ${t.triageStatus === 'addressed_or_refuted' ? 'border-emerald-500/35 bg-emerald-500/10' : t.triageStatus === 'partially_addressed' ? 'border-amber-500/35 bg-amber-500/10' : 'border-blue-500/35 bg-blue-500/10'} text-xs space-y-1">
               <div class="font-semibold">🤖 Quasar Follow-Up — ${esc(t.triageLabel || t.triageBadge || 'Code Assessment')}</div>
               <div><b>✅ What's Done:</b> ${esc(whatDone)}</div>
               <div><b>⚠️ What Isn't Done:</b> ${esc(whatNotDone)}</div>
               <div><b>👉 What Should Be Done:</b> ${esc(whatShould)}</div>
             </div>` : ''}
+          ${isUntriagedGh ? `<div class="text-[11px] text-amber-300/90 italic">⏳ Not yet reviewed by AI — click <b>Review with AI</b> above to inspect against current code.</div>` : ''}
           ${((!STATE.activeSession?.pr || STATE.activeSession.pr.isOwnedByUser !== false) && t.status !== 'fixed' && ((Array.isArray(t.solutionOptions) && t.solutionOptions.length >= 2) || t.selectedSolution)) ? `
             <div class="space-y-1.5 pt-2 border-t border-cyan-500/30 text-xs">
               <div class="flex items-center justify-between gap-2">
@@ -2919,6 +2935,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       const isRemotePr = Boolean((pr.number && pr.owner && pr.mode !== 'local') || session.isTutorial || pr.mode === 'tutorial');
       const queuedCount = allThreads.filter((t) => t.selectedForFix && t.status !== 'fixed').length;
       const stagedCount = allThreads.filter((t) => isThreadStaged(t)).length;
+      const untriagedGhCount = allThreads.filter((t) =>
+        t.kind === 'github_existing' && t.status !== 'fixed' && (Boolean(t.needsAiTriage) || t.triageStatus === 'untriaged' || String(t.whatIsDone || '').trim() === 'Posted on PR timeline.')
+      ).length;
       const filtered = allThreads.filter((t) => {
         if (COMMENT_FILTER === 'staged') return isThreadStaged(t);
         if (COMMENT_FILTER === 'fix') return Boolean(t.selectedForFix);
@@ -2938,9 +2957,15 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="flex items-center gap-2">
               ${(isOwned || queuedCount > 0) ? `<button class="q-btn q-btn-primary" onclick="fixSelectedComments()">🔧 Send ${queuedCount > 0 ? queuedCount + ' ' : ''}to Agent to Fix</button>` : ''}
+              ${isRemotePr ? `<button class="q-btn" onclick="refreshGithubComments()" title="Pull new GitHub PR comments & replies without re-running the LLM (0 tokens)">💬 Pull GitHub Comments</button>` : ''}
               ${isRemotePr ? `<button class="q-btn q-btn-success" onclick="openPublishModal()">☁️ Publish to GitHub (${stagedCount})</button>` : ''}
             </div>
           </div>
+          ${untriagedGhCount > 0 ? `
+            <div class="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-200">
+              <span>🤖 <b>${untriagedGhCount} GitHub comment${untriagedGhCount === 1 ? '' : 's'}</b> ${untriagedGhCount === 1 ? 'has' : 'have'} not been reviewed by AI yet.</span>
+              <button class="q-btn q-btn-primary text-xs" onclick="triageGithubComments()">✨ Review with AI</button>
+            </div>` : ''}
           <div class="space-y-2.5">
             ${filtered.length ? filtered.map((t) => renderThreadCardHtml(t)).join('') : '<div class="text-xs text-[var(--q-muted)] py-4 text-center">No comments match this filter.</div>'}
           </div>
@@ -3257,6 +3282,43 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         OPTIMISTIC_AGENT_JOB = null;
         renderAgentActivityBanner();
         showToast(res?.error || 'Select at least one comment with Queue for Fix first.', true);
+      }
+    }
+
+    async function triageGithubComments() {
+      showToast('🤖 Dispatching AI to triage untriaged GitHub comments...');
+      const res = await apiCall('/api/triage-github-comments', 'POST', {
+        sessionId: STATE.activeSession?.sessionId || '',
+      });
+      if (res && res.ok) {
+        showToast(`🤖 AI is reviewing ${res.count || ''} GitHub comment(s)...`);
+        await refreshState(STATE.activeSession?.sessionId);
+      } else {
+        showToast(res?.error || 'Failed to dispatch GitHub comment triage', true);
+      }
+    }
+
+    async function refreshGithubComments() {
+      showToast('💬 Pulling latest GitHub comments (0 tokens)...');
+      const res = await apiCall('/api/refresh-github-comments', 'POST', {
+        sessionId: STATE.activeSession?.sessionId || '',
+      });
+      if (res && res.ok) {
+        await refreshState(STATE.activeSession?.sessionId);
+        const addedT = Number(res.addedThreads || 0);
+        const addedR = Number(res.addedReplies || 0);
+        const addedTop = Number(res.addedTopLevel || 0);
+        if (addedT === 0 && addedR === 0 && addedTop === 0) {
+          showToast(`💬 GitHub comments already up to date (${res.totalGithubThreads || 0} inline thread(s)).`);
+        } else {
+          const parts = [];
+          if (addedT > 0) parts.push(`${addedT} new inline comment(s)`);
+          if (addedR > 0) parts.push(`${addedR} new reply(ies)`);
+          if (addedTop > 0) parts.push(`${addedTop} new PR comment(s)`);
+          showToast(`💬 Pulled ${parts.join(', ')} from GitHub (0 tokens)!`);
+        }
+      } else {
+        showToast(res?.error || 'Failed to pull GitHub comments', true);
       }
     }
 
@@ -4842,6 +4904,87 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
                         workspace_dir=ws_dir,
                         allow_stale=bool(data.get("allowStale", False)),
                     )
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if pathname == "/api/triage-github-comments":
+            try:
+                session_path, session = resolve_target_session(
+                    data.get("sessionId"), data.get("conversationId")
+                )
+                if not session_path or not session:
+                    self._send_json(404, {"ok": False, "error": "No active session"})
+                    return
+                all_gh = [
+                    t for t in (session.get("threads") or [])
+                    if isinstance(t, dict)
+                    and t.get("kind") == "github_existing"
+                    and t.get("status") not in ("dismissed", "fixed")
+                ]
+                targets = [
+                    t for t in all_gh
+                    if t.get("needsAiTriage")
+                    or t.get("triageStatus") == "untriaged"
+                    or str(t.get("whatIsDone") or "").strip() == "Posted on PR timeline."
+                ]
+                to_triage = targets or all_gh
+                if not to_triage:
+                    self._send_json(200, {"ok": True, "count": 0})
+                    return
+                ws_dir = str(session.get("workspaceDir") or session.get("repoDir") or os.getcwd())
+                scratch_dir = str(session.get("scratchDir") or os.path.dirname(session_path))
+                triage_out = os.path.join(scratch_dir, "github_comment_triage.json")
+                pub_script = os.path.join(SCRIPTS_DIR, "publish_review_session.py")
+                pr_num = (session.get("pr") or {}).get("number") or ""
+                lines = []
+                for t in to_triage:
+                    loc = "TOP-LEVEL PR COMMENT" if t.get("isTopLevel") else f"{t.get('path')}:L{t.get('startLine') or 1}"
+                    body = str(t.get("draftComment") or ((t.get("messages") or [{}])[0].get("body")) or "").strip()[:800]
+                    lines.append(f"- id: `{t.get('id')}` | author: @{t.get('author') or 'reviewer'} | location: `{loc}`\n  comment: {json.dumps(body)}")
+                prompt = (
+                    f"Using the `quasar` skill, triage ONLY these {len(to_triage)} untriaged GitHub PR comment(s) on PR #{pr_num} "
+                    f"against the current code in `{session.get('headSnapshotRoot') or session.get('repoDir') or ws_dir}` "
+                    f"(do NOT re-run `collect_pr_context.py` or rewrite CliffsNotes/chapters/staged findings):\n\n"
+                    + "\n".join(lines)
+                    + f"\n\nWrite a JSON file at `{triage_out}` with `{{\"existingCommentAssessments\": [...]}}` where each item has "
+                    "`id`, `triageStatus` (`addressed_or_refuted` | `partially_addressed` | `recommended_fix` | `needs_attention`), "
+                    "`triageBadge`, `triageLabel`, `triageSummary`, `whatIsDone`, `whatIsNotDone`, `whatShouldBeDone`, and `recommendedForFix`. "
+                    f"Then apply it with:\n```bash\npython3 \"{pub_script}\" --apply-triage --input \"{triage_out}\" --workspace-dir \"{ws_dir}\"\n```"
+                )
+                dres = dispatch_to_agent(
+                    prompt,
+                    title=f"Quasar: Triage {len(to_triage)} GitHub Comment(s)",
+                    conversation_id=data.get("conversationId") or session.get("conversationId"),
+                    workspace_dir=ws_dir,
+                    effort="low",
+                    allow_edits=False,
+                )
+                self._send_json(
+                    200 if dres.get("ok") else 500,
+                    {"ok": bool(dres.get("ok")), "count": len(to_triage), "error": dres.get("error")},
+                )
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if pathname == "/api/refresh-github-comments":
+            try:
+                session_path, session = resolve_target_session(
+                    data.get("sessionId"), data.get("conversationId")
+                )
+                if not session_path or not session:
+                    self._send_json(404, {"ok": False, "error": "No active session"})
+                    return
+                if SCRIPTS_DIR not in sys.path:
+                    sys.path.insert(0, SCRIPTS_DIR)
+                import collect_pr_context  # type: ignore
+
+                md_path = str(session.get("cliffsNotesMarkdownPath") or "").strip() or None
+                res = collect_pr_context.refresh_github_comments_for_session(
+                    session_path, cliffs_notes_md_path=md_path
+                )
                 self._send_json(200 if res.get("ok") else 400, res)
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})

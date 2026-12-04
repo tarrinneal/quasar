@@ -396,10 +396,21 @@ class _ThreadCardState extends State<ThreadCard> {
               ),
             ),
 
-          // Structured Quasar Follow-Up on EVERY GitHub comment
-          if (isGh && !t.isFixed) ...<Widget>[
+          // Structured Quasar Follow-Up on triaged GitHub comments (hide for untriaged 0-token pulls)
+          if (isGh && !t.isFixed && !t.isUntriagedGithub) ...<Widget>[
             const SizedBox(height: 8),
             _QuasarFollowUpBox(thread: t),
+          ],
+          if (t.isUntriagedGithub) ...<Widget>[
+            const SizedBox(height: 6),
+            const Text(
+              '⏳ Not yet reviewed by AI — click "Review with AI" above to inspect against current code.',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontStyle: FontStyle.italic,
+                color: Color(0xFFE3B341),
+              ),
+            ),
           ],
 
           // Uncertain preference calibration prompt

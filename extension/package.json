@@ -2,7 +2,7 @@
   "name": "codeium-dev",
   "displayName": "Quasar",
   "description": "Comprehension-first GitHub PR & local branch review tool. Features interactive CliffsNotes study guides with expandable code snippets, clickable SVG flowcharts, logical reading tours, native side-by-side diffs, inline Ask-Quasar comment threads, and 1-click GitHub Review publishing.",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "publisher": "codeium",
   "icon": "media/quasar-icon.png",
   "license": "MIT",
@@ -395,6 +395,18 @@
         "icon": "$(pass)"
       },
       {
+        "command": "quasar.refreshGithubComments",
+        "title": "Pull Latest GitHub Comments (0 Tokens)",
+        "category": "Quasar",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "quasar.triageGithubComments",
+        "title": "Review Untriaged GitHub Comments with AI",
+        "category": "Quasar",
+        "icon": "$(sparkle)"
+      },
+      {
         "command": "quasar.closeReview",
         "title": "Close Active Review & Clear IDE Annotations",
         "category": "Quasar",
@@ -539,9 +551,19 @@
           "group": "navigation@1"
         },
         {
+          "command": "quasar.refreshGithubComments",
+          "when": "view == quasar.commentsTree && quasar.isRemotePrReview",
+          "group": "navigation@1"
+        },
+        {
           "command": "quasar.refreshSession",
           "when": "view == quasar.commentsTree && quasar.hasActiveReview",
           "group": "navigation@2"
+        },
+        {
+          "command": "quasar.refreshGithubComments",
+          "when": "view == quasar.commentsTree && quasar.isRemotePrReview",
+          "group": "1_actions@0"
         },
         {
           "command": "quasar.fixSelectedComments",
@@ -619,6 +641,11 @@
           "command": "quasar.openPrInBrowser",
           "when": "view == quasar.cliffsNotesTree && viewItem == pr-header",
           "group": "0_open@1"
+        },
+        {
+          "command": "quasar.refreshGithubComments",
+          "when": "view == quasar.cliffsNotesTree && viewItem == pr-header && quasar.isRemotePrReview",
+          "group": "0_open@2"
         },
         {
           "command": "quasar.requeueInboxItem",

@@ -98,6 +98,68 @@ class TestIncrementalResolvedFindings(unittest.TestCase):
         self.assertFalse(by_id["finding-4"].get("stagedForGithub"))
         self.assertTrue(by_id["finding-4"].get("resolvedInDelta"))
 
+    def test_top_level_prior_findings_are_included_in_recheck_when_delta_changes(self) -> None:
+        import tempfile
+        import collect_pr_context as cpc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_head = Path(tmp) / "old_head"
+            new_head = Path(tmp) / "new_head"
+            old_base = Path(tmp) / "old_base"
+            new_base = Path(tmp) / "new_base"
+            for d in (old_head, new_head, old_base, new_base):
+                d.mkdir()
+            (old_head / "lib.dart").write_text("void a() {}\n", encoding="utf-8")
+            (new_head / "lib.dart").write_text("void a() {}\nvoid b() {}\n", encoding="utf-8")
+            (new_head / "SKILL.md").write_text("updated skill\n", encoding="utf-8")
+
+            prior_sess = {
+                "pr": {"headSha": "oldsha1", "baseSha": "basesha1"},
+                "headSnapshotRoot": str(old_head),
+                "baseSnapshotRoot": str(old_base),
+                "chapters": [],
+                "threads": [
+                    {
+                        "id": "top-level-review",
+                        "kind": "ai_candidate",
+                        "status": "staged",
+                        "isTopLevel": True,
+                        "path": "TOP_LEVEL_PR_COMMENTS.md",
+                        "title": "Combined summary",
+                    },
+                    {
+                        "id": "finding-top-1",
+                        "kind": "ai_candidate",
+                        "status": "staged",
+                        "isTopLevel": True,
+                        "path": "TOP_LEVEL_PR_COMMENTS.md",
+                        "targetFile": "SKILL.md",
+                        "title": "Update SKILL.md",
+                        "draftComment": "Please update SKILL.md",
+                    },
+                ],
+            }
+            new_files = [
+                {"path": "lib.dart", "status": "modified", "additions": 1, "deletions": 0},
+                {"path": "SKILL.md", "status": "added", "additions": 1, "deletions": 0},
+            ]
+            inc = cpc.build_incremental_delta_package(
+                prior_sess=prior_sess,
+                metadata={"headSha": "newsha2", "baseSha": "basesha1"},
+                files_list=new_files,
+                base_root=str(new_base),
+                head_root=str(new_head),
+                repo_dir=tmp,
+                owner="flutter",
+                repo="packages",
+            )
+            recheck_ids = [f["id"] for f in inc["priorFindingsToRecheck"]]
+            untouched_ids = [t["id"] for t in inc["carriedUntouchedThreads"]]
+            self.assertIn("finding-top-1", recheck_ids)
+            self.assertNotIn("finding-top-1", untouched_ids)
+            self.assertIn("top-level-review", untouched_ids)
+            self.assertNotIn("top-level-review", recheck_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

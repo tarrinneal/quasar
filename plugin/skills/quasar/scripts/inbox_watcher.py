@@ -115,6 +115,7 @@ DEFAULT_INBOX_SETTINGS: Dict[str, Any] = {
     "cliAgent": "",  # "" = agy default main agent
     "pollIntervalMinutes": 15,
     "reviewTimeoutMinutes": 60,
+    "readySortMode": "priority_blocking",  # "priority_blocking" | "quick_wins" | "recent"
     "maxConcurrency": 1,
     "maxReviewsPerCycle": 1,
     "maxReviewsPerDay": 6,
@@ -317,6 +318,10 @@ def normalize_inbox_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             out["reviewTimeoutMinutes"] = max(5, min(240, int(raw["reviewTimeoutMinutes"])))
         except Exception:
             pass
+    if "readySortMode" in raw:
+        rsm = str(raw.get("readySortMode") or "").strip().lower()
+        if rsm in ("priority_blocking", "quick_wins", "recent"):
+            out["readySortMode"] = rsm
     if "maxConcurrency" in raw:
         try:
             out["maxConcurrency"] = max(1, min(4, int(raw["maxConcurrency"])))
@@ -841,6 +846,85 @@ def _flush_etag_cache() -> None:
         pass
 
 
+class GitHubApiError(RuntimeError):
+    def __init__(self, message: str, code: int = 0, kind: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.kind = kind
+
+
+def _format_github_http_error(exc: urllib.error.HTTPError) -> Tuple[str, str]:
+    detail = ""
+    try:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        if body:
+            try:
+                parsed_err = json.loads(body)
+                if isinstance(parsed_err, dict) and parsed_err.get("message"):
+                    detail = str(parsed_err["message"]).strip()
+            except Exception:
+                detail = body[:240]
+    except Exception:
+        pass
+
+    headers = exc.headers
+    if exc.code == 401:
+        return (
+            f"GitHub authentication failed (401: {detail or 'token expired, revoked, or invalid'}). "
+            "Update your GitHub token in Quasar to resume syncing.",
+            "github_auth_401",
+        )
+
+    if exc.code in (403, 429):
+        rate_rem = ""
+        rate_reset = ""
+        retry_after = ""
+        sso_hdr = ""
+        req_perms = ""
+        if headers:
+            rate_rem = str(headers.get("X-RateLimit-Remaining") or "").strip()
+            rate_reset = str(headers.get("X-RateLimit-Reset") or "").strip()
+            retry_after = str(headers.get("Retry-After") or "").strip()
+            sso_hdr = str(headers.get("X-GitHub-SSO") or "").strip()
+            req_perms = str(
+                headers.get("X-Accepted-GitHub-Permissions")
+                or headers.get("X-Accepted-OAuth-Scopes")
+                or ""
+            ).strip()
+
+        if rate_rem == "0" or retry_after or "rate limit" in detail.lower() or exc.code == 429:
+            wait_str = ""
+            if retry_after.isdigit():
+                wait_str = f" — retry in ~{retry_after}s"
+            elif rate_reset.isdigit():
+                delta = max(1, int(rate_reset) - int(time.time()))
+                wait_str = f" — resets in ~{delta}s"
+            return (
+                f"GitHub API rate-limited (HTTP {exc.code}{wait_str}). {detail or 'Will retry automatically on next sync.'}",
+                "rate_limit",
+            )
+
+        if sso_hdr:
+            m_url = re.search(r"url=([^\s;]+)", sso_hdr)
+            sso_url = m_url.group(1) if m_url else ""
+            suffix = f" — authorize your token at {sso_url}" if sso_url else ""
+            return (
+                f"GitHub HTTP 403 (SAML SSO authorization required): {detail or 'Organization requires SSO'}{suffix}",
+                "github_auth_403",
+            )
+
+        if detail:
+            if req_perms and "permission" not in detail.lower() and "scope" not in detail.lower() and "lifetime" not in detail.lower():
+                detail = f"{detail} (required: {req_perms})"
+            return (f"GitHub API HTTP 403: {detail}", "github_auth_403")
+        return (
+            "GitHub API HTTP 403 Forbidden — check token scopes/permissions or org SSO authorization.",
+            "github_auth_403",
+        )
+
+    return (f"GitHub API HTTP {exc.code}: {detail or exc.reason}", "")
+
+
 def _gh_api_get(path_or_url: str, token: str, timeout: float = 20.0, flush_etag: bool = True) -> Any:
     """GitHub REST GET with automatic `If-None-Match` (`ETag`) caching.
     Unchanged resources return `HTTP 304 Not Modified`, consuming 0 GitHub rate-limit quota.
@@ -858,8 +942,8 @@ def _gh_api_get(path_or_url: str, token: str, timeout: float = 20.0, flush_etag:
         cached_etag = str((cached_entry or {}).get("etag") or "")
         if is_search_url and not cached_etag and _LAST_SEARCH_200_TS > 0:
             elapsed = time.time() - _LAST_SEARCH_200_TS
-            if elapsed < 0.25:
-                time.sleep(0.25 - elapsed)
+            if elapsed < 1.8:
+                time.sleep(1.8 - elapsed)
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -889,14 +973,17 @@ def _gh_api_get(path_or_url: str, token: str, timeout: float = 20.0, flush_etag:
             with _ETAG_LOCK:
                 cached_entry["ts"] = time.time()
             return cached_entry["data"]
-        raise
+        msg, kind = _format_github_http_error(exc)
+        raise GitHubApiError(msg, code=exc.code, kind=kind) from exc
 
 
 def _is_http_401(exc: BaseException) -> bool:
+    if isinstance(exc, GitHubApiError) and exc.code == 401:
+        return True
     if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
         return True
     msg = str(exc).lower()
-    return "401" in msg and ("unauthorized" in msg or "bad credentials" in msg)
+    return "401" in msg and ("unauthorized" in msg or "bad credentials" in msg or "authentication failed" in msg)
 
 
 def _get_fallback_github_token(failed_token: str) -> Optional[str]:
@@ -1007,6 +1094,12 @@ def sync_github_queue(
     extra_qual = f" {extra_flags}" if extra_flags else ""
     authored_all_open = str(cfg.get("authoredPrMode") or "feedback_only") == "all_open"
 
+    recency_days = int(cfg.get("onlyUpdatedWithinDays") or 0)
+    passive_updated_qual = ""
+    if recency_days > 0 and "updated:" not in extra_qual.lower():
+        cutoff_day = (_now_utc() - datetime.timedelta(days=recency_days)).strftime("%Y-%m-%d")
+        passive_updated_qual = f" updated:>={cutoff_day}"
+
     queries: List[Tuple[str, str]] = []
     if cfg.get("watchAuthoredPrs", True):
         queries.append(("author", f"is:pr is:open author:{login}{draft_qual}{repo_qual}{extra_qual}"))
@@ -1016,18 +1109,22 @@ def sync_github_queue(
         )
     if cfg.get("watchReviewedBy", True):
         queries.append(
-            ("reviewed_by", f"is:pr is:open reviewed-by:{login} -author:{login}{draft_qual}{repo_qual}{extra_qual}")
+            ("reviewed_by", f"is:pr is:open reviewed-by:{login} -author:{login}{draft_qual}{repo_qual}{passive_updated_qual}{extra_qual}")
         )
-    if cfg.get("watchCommented", True):
+    watch_commented = bool(cfg.get("watchCommented", True))
+    watch_mentioned = bool(cfg.get("watchMentioned", True))
+    if watch_commented and watch_mentioned:
+        # Collapse commenter + mentions + assignee into a single `involves:` query (saves 2 global search calls/sync)
         queries.append(
-            ("commented", f"is:pr is:open commenter:{login} -author:{login}{draft_qual}{repo_qual}{extra_qual}")
+            ("commented", f"is:pr is:open involves:{login} -author:{login}{draft_qual}{repo_qual}{passive_updated_qual}{extra_qual}")
         )
-    if cfg.get("watchMentioned", True):
+    elif watch_commented:
         queries.append(
-            ("mentioned", f"is:pr is:open mentions:{login} -author:{login}{draft_qual}{repo_qual}{extra_qual}")
+            ("commented", f"is:pr is:open commenter:{login} -author:{login}{draft_qual}{repo_qual}{passive_updated_qual}{extra_qual}")
         )
+    elif watch_mentioned:
         queries.append(
-            ("mentioned", f"is:pr is:open assignee:{login} -author:{login}{draft_qual}{repo_qual}{extra_qual}")
+            ("mentioned", f"is:pr is:open mentions:{login} -author:{login}{draft_qual}{repo_qual}{passive_updated_qual}{extra_qual}")
         )
     if watched_repos and not restrict_repos and cfg.get("watchWatchedRepos", True):
         extra_repo_q = " ".join(f"repo:{r}" for r in watched_repos[:12])
@@ -1084,18 +1181,30 @@ def sync_github_queue(
     # Stage 1: Fetch lightweight PR lists from `/search/issues` first (ETag-cached; stops at page 1 on incremental polls)
     discovered: Dict[str, Dict[str, Any]] = {}
     tried_fallback_token = False
+    partial_rate_limit = False
     while True:
         discovered.clear()
         truncated_search_cutoff = None
+        partial_rate_limit = False
+        completed_buckets = 0
         try:
             for role, q in queries:
                 enc_q = urllib.parse.quote(q)
-                for page in range(1, 4):
-                    search_res = _gh_api_get(
-                        f"/search/issues?q={enc_q}&sort=updated&order=desc&per_page=100&page={page}",
-                        token,
-                        flush_etag=False,
-                    )
+                max_pages = 2 if role in ("commented", "mentioned") else 4
+                for page in range(1, max_pages):
+                    try:
+                        search_res = _gh_api_get(
+                            f"/search/issues?q={enc_q}&sort=updated&order=desc&per_page=100&page={page}",
+                            token,
+                            flush_etag=False,
+                        )
+                    except GitHubApiError as g_exc:
+                        if g_exc.kind == "rate_limit" and completed_buckets > 0:
+                            # Keep higher-priority buckets we already fetched instead of aborting the whole sync
+                            partial_rate_limit = True
+                            truncated_search_cutoff = now_utc
+                            break
+                        raise
                     items = search_res.get("items") or []
                     for issue in items:
                         if issue.get("draft") and not cfg.get("includeDrafts"):
@@ -1137,6 +1246,9 @@ def sync_github_queue(
                             if truncated_search_cutoff is None or oldest_dt < truncated_search_cutoff:
                                 truncated_search_cutoff = oldest_dt
                             break
+                if partial_rate_limit:
+                    break
+                completed_buckets += 1
             break
         except Exception as exc:
             if _is_http_401(exc) and not tried_fallback_token:
@@ -1146,7 +1258,10 @@ def sync_github_queue(
                     token = fb
                     continue
             _flush_etag_cache()
-            if _is_http_401(exc):
+            if isinstance(exc, GitHubApiError):
+                st["lastSyncError"] = str(exc)
+                st["lastSyncErrorKind"] = exc.kind or ""
+            elif _is_http_401(exc):
                 st["lastSyncError"] = GITHUB_AUTH_401_MSG
                 st["lastSyncErrorKind"] = "github_auth_401"
             else:
@@ -3507,12 +3622,44 @@ def build_inbox_payload() -> Dict[str, Any]:
         "waiting": 6,
         "deleted": 7,
     }
+    ready_sort_mode = str(settings.get("readySortMode") or "priority_blocking").strip().lower()
+    if ready_sort_mode not in ("priority_blocking", "quick_wins", "recent"):
+        ready_sort_mode = "priority_blocking"
+    ready_role_tier = {
+        "reviewer": 0,
+        "reviewed_by": 1,
+        "mentioned": 2,
+        "commented": 3,
+        "watched_repo": 4,
+        "custom_query": 4,
+    }
+
+    def _ready_priority_tuple(x: Dict[str, Any]) -> Tuple[int, int, int, int]:
+        grp = str(x.get("inboxGroup") or "")
+        if grp not in ("ready_to_review", "author_action_needed") or ready_sort_mode == "recent":
+            return (0, 0, 0, 0)
+        if grp == "author_action_needed":
+            return (
+                0 if x.get("changesRequested") else 1,
+                0 if (x.get("unread") or x.get("updatedSinceLastReview")) else 1,
+                -int(x.get("actionableGhCommentsCount") or x.get("reviewCommentsCount") or 0),
+                0,
+            )
+        role_t = ready_role_tier.get(str(x.get("role") or ""), 5)
+        unread_t = 0 if (x.get("unread") or x.get("updatedSinceLastReview")) else 1
+        blk = int(x.get("blockingCount") or 0)
+        diff_sz = int(x.get("additions") or 0) + int(x.get("deletions") or 0)
+        if ready_sort_mode == "quick_wins":
+            return (role_t, unread_t, 0 if blk == 0 else 1, diff_sz)
+        return (role_t, unread_t, 0 if blk > 0 else 1, -blk)
+
     items_list.sort(key=lambda x: str(x.get("updatedAt") or ""), reverse=True)
-    # Surface erred items at the top of the Queued section so quota/timeout issues are immediately visible
+    # Surface erred items at the top of the Queued section and order Ready reviews by priority
     items_list.sort(
         key=lambda x: (
             group_order.get(str(x.get("inboxGroup")), 9),
             0 if (x.get("inboxGroup") == "queued" and x.get("lastError")) else 1,
+            _ready_priority_tuple(x),
         )
     )
 

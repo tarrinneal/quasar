@@ -69,6 +69,11 @@ class InboxView extends StatelessWidget {
     final InboxSettings cfg = inbox.settings;
     String mode = cfg.mode;
     String effort = cfg.effort;
+    String readySortMode =
+        const <String>['priority_blocking', 'quick_wins', 'recent']
+                .contains(cfg.readySortMode)
+            ? cfg.readySortMode
+            : 'priority_blocking';
     String authoredPrMode =
         cfg.authoredPrMode == 'all_open' ? 'all_open' : 'feedback_only';
     final TextEditingController pollCtrl =
@@ -521,6 +526,32 @@ class InboxView extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: readySortMode,
+                    decoration: const InputDecoration(
+                      labelText: 'Ready Reviews Sort Order',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: const <DropdownMenuItem<String>>[
+                      DropdownMenuItem<String>(
+                        value: 'priority_blocking',
+                        child: Text('🔴 Priority — Blocking First (Default)'),
+                      ),
+                      DropdownMenuItem<String>(
+                        value: 'quick_wins',
+                        child: Text('⚡ Quick Wins — Smallest / Cleanest First'),
+                      ),
+                      DropdownMenuItem<String>(
+                        value: 'recent',
+                        child: Text('🕒 Most Recently Updated'),
+                      ),
+                    ],
+                    onChanged: (String? v) => setModal(
+                      () => readySortMode = v ?? 'priority_blocking',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   CheckboxListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
@@ -579,6 +610,7 @@ class InboxView extends StatelessWidget {
       'pollIntervalMinutes': int.tryParse(pollCtrl.text.trim()) ?? 15,
       'reviewTimeoutMinutes':
           (int.tryParse(timeoutCtrl.text.trim()) ?? 60).clamp(5, 240),
+      'readySortMode': readySortMode,
       'maxReviewsPerCycle': int.tryParse(maxCycleCtrl.text.trim()) ?? 1,
       'maxReviewsPerDay': int.tryParse(maxDayCtrl.text.trim()) ?? 6,
       'maxConcurrency': int.tryParse(concCtrl.text.trim()) ?? 1,

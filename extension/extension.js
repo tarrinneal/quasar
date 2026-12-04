@@ -2198,6 +2198,7 @@ const DEFAULT_INBOX_SETTINGS = {
   cliAgent: '',
   pollIntervalMinutes: 15,
   reviewTimeoutMinutes: 60,
+  readySortMode: 'priority_blocking',
   maxConcurrency: 1,
   maxReviewsPerCycle: 1,
   maxReviewsPerDay: 6,
@@ -2423,6 +2424,47 @@ function loadInboxPayloadSync() {
     waiting: 6,
     deleted: 7,
   };
+  const readySortMode = ['priority_blocking', 'quick_wins', 'recent'].includes(
+    String(settings.readySortMode || 'priority_blocking')
+  )
+    ? String(settings.readySortMode || 'priority_blocking')
+    : 'priority_blocking';
+  const readyRoleTier = {
+    reviewer: 0,
+    reviewed_by: 1,
+    mentioned: 2,
+    commented: 3,
+    watched_repo: 4,
+    custom_query: 4,
+  };
+  const compareTuples = (ta, tb) => {
+    for (let idx = 0; idx < ta.length; idx++) {
+      if (ta[idx] !== tb[idx]) return ta[idx] - tb[idx];
+    }
+    return 0;
+  };
+  const readyPriorityTuple = (x) => {
+    const grp = x.inboxGroup;
+    if ((grp !== 'ready_to_review' && grp !== 'author_action_needed') || readySortMode === 'recent') {
+      return [0, 0, 0, 0];
+    }
+    if (grp === 'author_action_needed') {
+      return [
+        x.changesRequested ? 0 : 1,
+        x.unread || x.updatedSinceLastReview ? 0 : 1,
+        -Number(x.actionableGhCommentsCount || x.reviewCommentsCount || 0),
+        0,
+      ];
+    }
+    const roleT = readyRoleTier[String(x.role || '')] ?? 5;
+    const unreadT = x.unread || x.updatedSinceLastReview ? 0 : 1;
+    const blk = Number(x.blockingCount || 0);
+    const diffSz = Number(x.additions || 0) + Number(x.deletions || 0);
+    if (readySortMode === 'quick_wins') {
+      return [roleT, unreadT, blk === 0 ? 0 : 1, diffSz];
+    }
+    return [roleT, unreadT, blk > 0 ? 0 : 1, -blk];
+  };
   itemsList.sort((a, b) => {
     const ga = orderMap[a.inboxGroup] ?? 9;
     const gb = orderMap[b.inboxGroup] ?? 9;
@@ -2431,6 +2473,10 @@ function loadInboxPayloadSync() {
       const ea = a.lastError ? 0 : 1;
       const eb = b.lastError ? 0 : 1;
       if (ea !== eb) return ea - eb;
+    }
+    if (a.inboxGroup === 'ready_to_review' || a.inboxGroup === 'author_action_needed') {
+      const cmp = compareTuples(readyPriorityTuple(a), readyPriorityTuple(b));
+      if (cmp !== 0) return cmp;
     }
     return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
   });
@@ -2646,6 +2692,9 @@ function getSessionStaleHeadInfo(session) {
   }
 
   let latestSha = '';
+  if (session.staleHeadInfo && session.staleHeadInfo.latestHeadSha) {
+    latestSha = String(session.staleHeadInfo.latestHeadSha);
+  }
   try {
     const inboxPayload = loadInboxPayloadSync();
     for (const it of inboxPayload.items || []) {
@@ -2781,11 +2830,14 @@ class InboxTreeProvider {
       };
       roots.push(statusItem);
 
+      const isRateLimitErr = lastSyncErrorKind === 'rate_limit' || /rate[- ]limit/i.test(String(lastSyncError || ''));
       const isGithubAuthErr = Boolean(
         lastSyncError &&
+          !isRateLimitErr &&
           (lastSyncErrorKind === 'github_auth_401' ||
+            lastSyncErrorKind === 'github_auth_403' ||
             lastSyncErrorKind === 'github_auth_missing' ||
-            /401|unauthorized|bad credentials|token|authentication failed/i.test(lastSyncError))
+            /401|403|unauthorized|forbidden|bad credentials|saml sso|token|authentication failed/i.test(lastSyncError))
       );
       if (!isGithubAuthErr) {
         this._lastPromptedGithubAuthError = '';
@@ -3072,7 +3124,14 @@ class InboxTreeProvider {
         const diffStats = `+${it.additions || 0}/-${it.deletions || 0}`;
         if (it.inboxGroup === 'ready_to_review') {
           const fCnt = Number(it.findingsCount || 0);
-          node.description = `${fCnt} finding${fCnt === 1 ? '' : 's'} • ${diffStats}`;
+          const bCnt = Number(it.blockingCount || 0);
+          const sevTag =
+            bCnt > 0
+              ? `🔴 ${bCnt} blocking • `
+              : fCnt === 0
+              ? '✅ Clean • '
+              : '';
+          node.description = `${sevTag}${fCnt} finding${fCnt === 1 ? '' : 's'} • ${diffStats}`;
           node.iconPath = new vscode.ThemeIcon(
             'pass-filled',
             new vscode.ThemeColor('charts.green')
@@ -4070,8 +4129,33 @@ function finalizeExistingCommentTriage(rawTriage, t) {
   };
 }
 
+function isUntriagedGithubThread(t) {
+  if (!t || t.kind !== 'github_existing' || t.status === 'fixed' || t.status === 'dismissed') {
+    return false;
+  }
+  if (t.needsAiTriage === true || t.triageStatus === 'untriaged') return true;
+  if (String(t.whatIsDone || '').trim() === 'Posted on PR timeline.') return true;
+  return false;
+}
+
 function inferExistingCommentTriage(t, session) {
   if (!t || t.kind !== 'github_existing') return null;
+  if (isUntriagedGithubThread(t)) {
+    return {
+      triageStatus: 'untriaged',
+      triageCategory: t.triageCategory || 'needs_ai_triage',
+      triageBadge: t.triageBadge || '⏳ Not Yet Reviewed by AI',
+      triageLabel: t.triageLabel || '⏳ Not yet reviewed by AI',
+      triageSummary: '',
+      whatIsDone: '',
+      whatIsNotDone: '',
+      whatShouldBeDone: '',
+      recommendedForFix: false,
+      skipFollowup: true,
+      followupAuthor: '',
+      followupBody: '',
+    };
+  }
   if (t.triageStatus && t.triageBadge && t.triageLabel) {
     return finalizeExistingCommentTriage(
       {
@@ -4329,6 +4413,37 @@ class CommentsTreeProvider {
 
       const activeThreads = threads.filter((t) => t.status !== 'dismissed');
       const rootNodes = [];
+      const staleInfo = getSessionStaleHeadInfo(session);
+      if (staleInfo) {
+        const oldS = staleInfo.reviewedHeadSha.slice(0, 7);
+        const newS = staleInfo.latestHeadSha.slice(0, 7);
+        const staleItem = new vscode.TreeItem(
+          `⚠️ Outdated Commit (${oldS} → ${newS}) — Click to Update`,
+          vscode.TreeItemCollapsibleState.None
+        );
+        staleItem.description = 'New commits on GitHub';
+        staleItem.iconPath = new vscode.ThemeIcon('sync', new vscode.ThemeColor('charts.yellow'));
+        staleItem.tooltip = new vscode.MarkdownString(
+          `### ⚠️ Newer Commits Pushed on GitHub\n\n` +
+            `- **Reviewed Commit**: \`${staleInfo.reviewedHeadSha}\`\n` +
+            `- **Latest PR HEAD**: \`${staleInfo.latestHeadSha}\`\n\n` +
+            `*Staged comments may be outdated. Click to run an Incremental Delta Review (\`${oldS} → ${newS}\`).*`
+        );
+        staleItem.command = {
+          command: 'quasar.loadPrFromUrl',
+          title: 'Update Review Incrementally',
+          arguments: [
+            {
+              url: staleInfo.prUrl,
+              forceNewReview: true,
+              incrementalFrom: path.join(getWindowStateDir(), 'active_session.json'),
+              effort: session.effortLevel || 'high',
+              commentsOnly: Boolean(session.commentsOnly),
+            },
+          ],
+        };
+        rootNodes.push(staleItem);
+      }
       const fixingNow = activeThreads.filter(
         (t) => t.status !== 'fixed' && t.fixStatus === 'in_progress'
       );
@@ -4512,30 +4627,35 @@ class CommentsTreeProvider {
       const statusPriority = {
         recommended_fix: 0,
         partially_addressed: 1,
-        needs_attention: 2,
-        addressed_or_refuted: 3,
+        untriaged: 2,
+        needs_attention: 3,
+        addressed_or_refuted: 4,
       };
       const existingGh = [...existingGhRaw].sort((a, b) => {
         const ta = inferExistingCommentTriage(a, session);
         const tb = inferExistingCommentTriage(b, session);
-        const pa = statusPriority[(ta && ta.triageStatus) || 'needs_attention'] ?? 2;
-        const pb = statusPriority[(tb && tb.triageStatus) || 'needs_attention'] ?? 2;
+        const pa = statusPriority[(ta && ta.triageStatus) || 'needs_attention'] ?? 3;
+        const pb = statusPriority[(tb && tb.triageStatus) || 'needs_attention'] ?? 3;
         return pa - pb;
       });
+      const untriagedGh = existingGh.filter(isUntriagedGithubThread);
       let ghShouldFixCount = 0;
       let ghPartialCount = 0;
+      let ghUntriagedCount = 0;
       let ghNeedsLookCount = 0;
       let ghRepliedCount = 0;
       for (const t of existingGh) {
         const tr = inferExistingCommentTriage(t, session);
         if (tr && tr.triageStatus === 'recommended_fix') ghShouldFixCount++;
         else if (tr && tr.triageStatus === 'partially_addressed') ghPartialCount++;
+        else if (tr && tr.triageStatus === 'untriaged') ghUntriagedCount++;
         else if (tr && tr.triageStatus === 'addressed_or_refuted') ghRepliedCount++;
         else ghNeedsLookCount++;
       }
       const existingSummaryParts = [];
       if (ghShouldFixCount > 0) existingSummaryParts.push(`🛠️ ${ghShouldFixCount} Should Fix`);
       if (ghPartialCount > 0) existingSummaryParts.push(`🟡 ${ghPartialCount} Partial`);
+      if (ghUntriagedCount > 0) existingSummaryParts.push(`⏳ ${ghUntriagedCount} Untriaged`);
       if (ghNeedsLookCount > 0) existingSummaryParts.push(`❓ ${ghNeedsLookCount} Need Look`);
       if (ghRepliedCount > 0) existingSummaryParts.push(`✅ ${ghRepliedCount} Addressed`);
 
@@ -4649,6 +4769,26 @@ class CommentsTreeProvider {
               },
             ]
           : []),
+        ...(untriagedGh.length > 0
+          ? [
+              {
+                id: 'triage-gh-action',
+                isActionNode: true,
+                label: `🤖 ${untriagedGh.length} GitHub Comment${untriagedGh.length === 1 ? '' : 's'} Not Yet Reviewed by AI`,
+                description: 'Click to have AI triage against current code',
+                icon: 'sparkle',
+                iconColor: 'charts.yellow',
+                command: {
+                  command: 'quasar.triageGithubComments',
+                  title: 'Review Untriaged GitHub Comments with AI',
+                },
+                tooltip:
+                  `### 🤖 Triage ${untriagedGh.length} Untriaged GitHub Comment${untriagedGh.length === 1 ? '' : 's'}\n\n` +
+                  `These comments were pulled from GitHub without running the LLM (0 tokens).\n\n` +
+                  `*Click to inspect them against the current PR code and populate real Quasar Follow-Up assessments.*`,
+              },
+            ]
+          : []),
         {
           id: 'existing',
           label:
@@ -4657,11 +4797,22 @@ class CommentsTreeProvider {
               : `Existing GitHub PR Comments (${existingGh.length})`,
           icon: 'github',
           items: existingGh,
-          expanded: isOwned && existingGh.length > 0,
+          expanded: (isOwned || untriagedGh.length > 0) && existingGh.length > 0,
         },
       ];
 
       for (const g of groups) {
+        if (g.isActionNode) {
+          const actNode = new vscode.TreeItem(g.label, vscode.TreeItemCollapsibleState.None);
+          if (g.description) actNode.description = g.description;
+          actNode.iconPath = g.iconColor
+            ? new vscode.ThemeIcon(g.icon, new vscode.ThemeColor(g.iconColor))
+            : new vscode.ThemeIcon(g.icon);
+          if (g.tooltip) actNode.tooltip = new vscode.MarkdownString(g.tooltip);
+          if (g.command) actNode.command = g.command;
+          rootNodes.push(actNode);
+          continue;
+        }
         const node = new vscode.TreeItem(
           g.label,
           g.expanded
@@ -5776,8 +5927,10 @@ function activate(context) {
       const range = new vscode.Range(startLine, 0, endLine, 0);
 
       const ghTriage = t.kind === 'github_existing' ? inferExistingCommentTriage(t, session) : null;
-      const rawMessages = (t.messages || []).map((m) => ({ ...m }));
-      if (ghTriage) {
+      const rawMessages = (t.messages || [])
+        .filter((m) => !(ghTriage && ghTriage.skipFollowup && m && m.isTriageNote))
+        .map((m) => ({ ...m }));
+      if (ghTriage && !ghTriage.skipFollowup && ghTriage.followupBody) {
         const existingTriageIdx = rawMessages.findIndex((m) => m && m.isTriageNote);
         if (existingTriageIdx >= 0) {
           const curBody = String(rawMessages[existingTriageIdx].body || '');
@@ -9027,6 +9180,109 @@ function activate(context) {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('quasar.triageGithubComments', async () => {
+      const sess = loadActiveSession();
+      if (!sess || !sess.pr) {
+        vscode.window.showInformationMessage('No active Quasar review session.');
+        return;
+      }
+      const allGh = (sess.threads || []).filter(
+        (t) => t.kind === 'github_existing' && t.status !== 'dismissed' && t.status !== 'fixed'
+      );
+      const targets = allGh.filter(isUntriagedGithubThread);
+      const toTriage = targets.length > 0 ? targets : allGh;
+      if (toTriage.length === 0) {
+        vscode.window.showInformationMessage('No GitHub comments to triage in this review.');
+        return;
+      }
+      const wsDir = getWindowWorkspaceRoot() || sess.workspaceDir || sess.repoDir || '';
+      const publishScript = path.join(PLUGIN_SCRIPTS_DIR, 'publish_review_session.py');
+      const scratchDir = sess.scratchDir || getWorkspaceStateDir(wsDir);
+      const triageOutPath = path.join(scratchDir, 'github_comment_triage.json');
+      const commentListMd = toTriage
+        .map((t) => {
+          const loc = t.isTopLevel ? 'TOP-LEVEL PR COMMENT' : `${t.path}:L${t.startLine || 1}`;
+          const body = String(t.draftComment || (t.messages && t.messages[0] && t.messages[0].body) || '').trim().slice(0, 800);
+          return `- id: \`${t.id}\` | author: @${t.author || 'reviewer'} | location: \`${loc}\`\n  comment: ${JSON.stringify(body)}`;
+        })
+        .join('\n');
+      const prompt =
+        `Using the \`quasar\` skill, triage ONLY these ${toTriage.length} untriaged GitHub PR comment(s) on PR #${sess.pr.number || ''} ` +
+        `against the current code in \`${sess.headSnapshotRoot || sess.repoDir || wsDir}\` (do NOT re-run \`collect_pr_context.py\` or rewrite CliffsNotes/chapters/staged findings):\n\n` +
+        `${commentListMd}\n\n` +
+        `Write a JSON file at \`${triageOutPath}\` with \`{"existingCommentAssessments": [...]}\` where each item has \`id\`, \`triageStatus\` (\`addressed_or_refuted\` | \`partially_addressed\` | \`recommended_fix\` | \`needs_attention\`), \`triageBadge\`, \`triageLabel\`, \`triageSummary\`, \`whatIsDone\`, \`whatIsNotDone\`, \`whatShouldBeDone\`, and \`recommendedForFix\`. ` +
+        `Then apply it with:\n` +
+        `\`\`\`bash\npython3 "${publishScript}" --apply-triage --input "${triageOutPath}" --workspace-dir "${wsDir}"\n\`\`\``;
+      await sendPromptToQuasar(prompt, `Quasar: Triage ${toTriage.length} GitHub Comment(s)`, wsDir);
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('quasar.refreshGithubComments', async () => {
+      const sess = loadActiveSession();
+      if (!sess || !sess.pr || !sess.pr.number || !sess.pr.owner || sess.pr.provider === 'gerrit') {
+        vscode.window.showInformationMessage('Pull Latest GitHub Comments requires an active GitHub PR review.');
+        return;
+      }
+      const scriptPath = path.join(PLUGIN_SCRIPTS_DIR, 'collect_pr_context.py');
+      if (!fs.existsSync(scriptPath)) {
+        vscode.window.showErrorMessage(`Could not locate collect_pr_context.py at ${scriptPath}.`);
+        return;
+      }
+      const wsDir = getWindowWorkspaceRoot() || sess.workspaceDir || sess.repoDir || '';
+      const args = [scriptPath, '--refresh-comments'];
+      if (wsDir) args.push('--workspace-dir', wsDir);
+
+      const res = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Quasar: Pulling latest GitHub comments for #${sess.pr.number} (0 tokens)...`,
+          cancellable: false,
+        },
+        () =>
+          new Promise((resolve) => {
+            execFile('python3', args, { timeout: 30000, env: getQuasarScriptEnv() }, (err, stdout, stderr) => {
+              try {
+                const parsed = JSON.parse((stdout || '').trim() || '{}');
+                resolve(parsed);
+              } catch (_) {
+                resolve({ ok: false, error: (stderr || (err && err.message) || 'Failed to refresh comments').trim() });
+              }
+            });
+          })
+      );
+
+      if (!res || !res.ok) {
+        vscode.window.showErrorMessage(`Failed to pull GitHub comments: ${(res && res.error) || 'Unknown error'}`);
+        return;
+      }
+      refreshAllUI(false);
+      const addedT = Number(res.addedThreads || 0);
+      const addedR = Number(res.addedReplies || 0);
+      const addedTop = Number(res.addedTopLevel || 0);
+      const total = Number(res.totalGithubThreads || 0);
+      const staleNote = res.isStaleHead
+        ? ` ⚠️ Newer commits pushed (${String(res.latestHeadSha || '').slice(0, 7)}) — consider running an Incremental Update.`
+        : '';
+      if (addedT === 0 && addedR === 0 && addedTop === 0) {
+        if (res.isStaleHead) {
+          vscode.window.showWarningMessage(
+            `💬 GitHub comments up to date (${total} thread${total === 1 ? '' : 's'}), but newer commits were pushed on GitHub (${String(res.latestHeadSha || '').slice(0, 7)}).`
+          );
+        } else {
+          vscode.window.setStatusBarMessage(`💬 GitHub comments already up to date (${total} inline thread${total === 1 ? '' : 's'})`, 4500);
+        }
+      } else {
+        const parts = [];
+        if (addedT > 0) parts.push(`${addedT} new inline comment${addedT === 1 ? '' : 's'}`);
+        if (addedR > 0) parts.push(`${addedR} new repl${addedR === 1 ? 'y' : 'ies'}`);
+        if (addedTop > 0) parts.push(`${addedTop} new PR comment${addedTop === 1 ? '' : 's'}`);
+        vscode.window.showInformationMessage(`💬 Pulled ${parts.join(', ')} from GitHub (0 tokens).${staleNote}`);
+      }
+    })
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand('quasar.markActiveReviewComplete', async () => {
       const sess = loadActiveSession();
       if (!sess) {
@@ -9192,6 +9448,17 @@ function activate(context) {
             act: 'review_timeout',
           },
           {
+            label: `$(list-ordered) Ready Reviews Sort: ${
+              cfg.readySortMode === 'quick_wins'
+                ? 'Quick Wins (Smallest / Cleanest First)'
+                : cfg.readySortMode === 'recent'
+                ? 'Most Recently Updated'
+                : 'Priority (Blocking First)'
+            }`,
+            description: 'How completed background reviews are ordered in Ready to Review',
+            act: 'ready_sort_mode',
+          },
+          {
             label: `$(flame) Background Effort & Format: ${String(cfg.effort || 'high').toUpperCase()} • ${cfg.commentsOnly ? 'Comments Only' : 'Full CliffsNotes + Tour'
               }`,
             description: 'Default effort level and output format for background pre-reviews',
@@ -9324,6 +9591,35 @@ function activate(context) {
               '--configure',
               '--settings-json',
               JSON.stringify({ reviewTimeoutMinutes: clamped }),
+            ]);
+            refreshInboxUI(false);
+          }
+        } else if (picked.act === 'ready_sort_mode') {
+          const sortPick = await vscode.window.showQuickPick(
+            [
+              {
+                label: '🔴 Priority — Blocking First (Recommended Default)',
+                description: 'Direct review requests → unread/updated → 🔴 blocking findings → most recent',
+                mode: 'priority_blocking',
+              },
+              {
+                label: '⚡ Quick Wins — Smallest / Cleanest First',
+                description: 'Direct review requests → unread/updated → 0-blocking & smallest diffs first',
+                mode: 'quick_wins',
+              },
+              {
+                label: '🕒 Most Recently Updated',
+                description: 'Chronological order by latest GitHub activity',
+                mode: 'recent',
+              },
+            ],
+            { title: 'Ready to Review Sort Order' }
+          );
+          if (sortPick) {
+            await runInboxWatcher([
+              '--configure',
+              '--settings-json',
+              JSON.stringify({ readySortMode: sortPick.mode }),
             ]);
             refreshInboxUI(false);
           }

@@ -1211,6 +1211,48 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
                   ),
                 ),
               if (sess != null &&
+                  (sess.pr.number ?? 0) > 0 &&
+                  !sess.isTutorial &&
+                  !sess.pr.isGerrit)
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      _showSnack('💬 Pulling latest GitHub comments (0 tokens)...');
+                      final Map<String, dynamic> res =
+                          await _api.refreshGithubComments(
+                        sessionId: sess.sessionId,
+                      );
+                      await _refreshState(silent: true);
+                      final int addedT =
+                          (res['addedThreads'] as num?)?.toInt() ?? 0;
+                      final int addedR =
+                          (res['addedReplies'] as num?)?.toInt() ?? 0;
+                      final int addedTop =
+                          (res['addedTopLevel'] as num?)?.toInt() ?? 0;
+                      if (addedT == 0 && addedR == 0 && addedTop == 0) {
+                        _showSnack(
+                          '💬 GitHub comments already up to date (${res['totalGithubThreads'] ?? 0} inline thread(s)).',
+                        );
+                      } else {
+                        final List<String> parts = <String>[];
+                        if (addedT > 0) parts.add('$addedT new inline comment(s)');
+                        if (addedR > 0) parts.add('$addedR new reply(ies)');
+                        if (addedTop > 0) parts.add('$addedTop new PR comment(s)');
+                        _showSnack(
+                          '💬 Pulled ${parts.join(', ')} from GitHub (0 tokens)!',
+                        );
+                      }
+                    } catch (e) {
+                      _showSnack('$e', isError: true);
+                    }
+                  },
+                  icon: const Icon(Icons.forum_outlined, size: 15),
+                  label: const Text(
+                    'Pull GitHub Comments',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
+              if (sess != null &&
                   ((sess.pr.number ?? 0) > 0 || sess.isTutorial))
                 OutlinedButton.icon(
                   onPressed: () => _showPublishDialog(sess),
@@ -1747,12 +1789,64 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
             ),
           );
         }
+        final int untriagedGhCount =
+            threads.where((ReviewThread t) => t.isUntriagedGithub).length;
         return ListView.separated(
           padding: const EdgeInsets.all(20),
-          itemCount: threads.length,
+          itemCount: threads.length + (untriagedGhCount > 0 ? 1 : 0),
           separatorBuilder: (_, _) => const SizedBox(height: 12),
           itemBuilder: (BuildContext ctx, int idx) {
-            final ReviewThread t = threads[idx];
+            if (untriagedGhCount > 0 && idx == 0) {
+              return Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFD29922).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: const Color(0xFFD29922).withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Text(
+                      '🤖 $untriagedGhCount GitHub comment${untriagedGhCount == 1 ? '' : 's'} ${untriagedGhCount == 1 ? 'has' : 'have'} not been reviewed by AI yet.',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFFE3B341),
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        try {
+                          _showSnack(
+                            '🤖 Dispatching AI to review $untriagedGhCount GitHub comment(s)...',
+                          );
+                          await _api.triageGithubComments(
+                            sessionId: sess.sessionId,
+                          );
+                          await _refreshState(silent: true);
+                        } catch (e) {
+                          _showSnack('$e', isError: true);
+                        }
+                      },
+                      icon: const Icon(Icons.auto_awesome, size: 14),
+                      label: const Text(
+                        'Review with AI',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+            final ReviewThread t =
+                threads[untriagedGhCount > 0 ? idx - 1 : idx];
             return ThreadCard(
               thread: t,
               isOwnedReview: sess.pr.isOwnedByUser,

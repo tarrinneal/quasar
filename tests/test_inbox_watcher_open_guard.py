@@ -308,6 +308,81 @@ class TestInboxWatcherOpenGuard(unittest.TestCase):
         self.assertIn("ghp_expired", seen_tokens)
         self.assertIn("ghp_fresh", seen_tokens)
 
+    def test_ready_sort_modes_order_completed_reviews_by_priority_or_quick_wins(self) -> None:
+        items = {
+            "r-commented-recent": {
+                "id": "r-commented-recent",
+                "owner": "org",
+                "repo": "repo",
+                "number": 1,
+                "role": "commented",
+                "matchedRoles": ["commented"],
+                "status": "ready",
+                "openInQueue": True,
+                "unread": True,
+                "blockingCount": 3,
+                "findingsCount": 5,
+                "additions": 20,
+                "deletions": 5,
+                "updatedAt": "2026-12-03T20:00:00Z",
+            },
+            "r-reviewer-clean-small": {
+                "id": "r-reviewer-clean-small",
+                "owner": "org",
+                "repo": "repo",
+                "number": 2,
+                "role": "reviewer",
+                "matchedRoles": ["reviewer"],
+                "status": "ready",
+                "openInQueue": True,
+                "unread": True,
+                "blockingCount": 0,
+                "findingsCount": 0,
+                "additions": 10,
+                "deletions": 2,
+                "updatedAt": "2026-12-01T10:00:00Z",
+            },
+            "r-reviewer-blocking-big": {
+                "id": "r-reviewer-blocking-big",
+                "owner": "org",
+                "repo": "repo",
+                "number": 3,
+                "role": "reviewer",
+                "matchedRoles": ["reviewer"],
+                "status": "ready",
+                "openInQueue": True,
+                "unread": True,
+                "blockingCount": 2,
+                "findingsCount": 4,
+                "additions": 800,
+                "deletions": 200,
+                "updatedAt": "2026-12-02T10:00:00Z",
+            },
+        }
+        state = {"items": items}
+        base_cfg = dict(inbox_watcher.DEFAULT_INBOX_SETTINGS)
+
+        with mock.patch.object(inbox_watcher, "load_inbox_state", return_value=state), \
+             mock.patch.object(inbox_watcher, "load_daemon_status", return_value={"running": False}), \
+             mock.patch.object(inbox_watcher, "discover_agy_models_and_agents", return_value={"models": [], "agents": []}):
+            # 1. priority_blocking: direct reviewer + blocking first, then direct reviewer clean, then commented
+            with mock.patch.object(inbox_watcher, "load_inbox_settings", return_value={**base_cfg, "readySortMode": "priority_blocking"}):
+                p1 = inbox_watcher.build_inbox_payload()
+            ids1 = [it["id"] for it in p1["items"]]
+            self.assertEqual(ids1, ["r-reviewer-blocking-big", "r-reviewer-clean-small", "r-commented-recent"])
+
+            # 2. quick_wins: direct reviewer clean/small first, then direct reviewer blocking, then commented
+            with mock.patch.object(inbox_watcher, "load_inbox_settings", return_value={**base_cfg, "readySortMode": "quick_wins"}):
+                p2 = inbox_watcher.build_inbox_payload()
+            ids2 = [it["id"] for it in p2["items"]]
+            self.assertEqual(ids2, ["r-reviewer-clean-small", "r-reviewer-blocking-big", "r-commented-recent"])
+
+            # 3. recent: pure updatedAt descending
+            with mock.patch.object(inbox_watcher, "load_inbox_settings", return_value={**base_cfg, "readySortMode": "recent"}):
+                p3 = inbox_watcher.build_inbox_payload()
+            ids3 = [it["id"] for it in p3["items"]]
+            self.assertEqual(ids3, ["r-commented-recent", "r-reviewer-blocking-big", "r-reviewer-clean-small"])
+
 
 if __name__ == "__main__":
     unittest.main()

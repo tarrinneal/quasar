@@ -279,6 +279,30 @@ class QuasarApiClient {
     );
   }
 
+  Future<Map<String, dynamic>> refreshGithubComments({
+    String? sessionId,
+  }) async {
+    return _postJson(
+      '/api/refresh-github-comments',
+      <String, dynamic>{
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
+      timeout: const Duration(seconds: 30),
+    );
+  }
+
+  Future<Map<String, dynamic>> triageGithubComments({
+    String? sessionId,
+  }) async {
+    return _postJson(
+      '/api/triage-github-comments',
+      <String, dynamic>{
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
+      timeout: const Duration(seconds: 30),
+    );
+  }
+
   Future<void> precomputeInboxItem(String itemId) async {
     await _postJson('/api/inbox-precompute', <String, dynamic>{
       'itemId': itemId,

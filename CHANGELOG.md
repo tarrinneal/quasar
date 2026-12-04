@@ -2,6 +2,29 @@
 
 All notable changes to **Quasar** are documented in this file.
 
+## [1.9.0] - 2026-12-04
+
+### Added
+- **1-Click "Review Untriaged GitHub Comments with AI" Action & Clean Untriaged State**:
+  - Stopped generating generic placeholder `Quasar Follow-Up` text (`"Posted on PR timeline."`) on untriaged top-level PR comments and 0-token refreshed GitHub comments (`needsAiTriage: true`, `triageStatus: "untriaged"`).
+  - Added `publish_review_session.py --apply-triage` (`apply_triage_only`) to merge AI `existingCommentAssessments` into `active_session.json` without touching CliffsNotes, chapters, or staged/dismissed comments.
+  - Added an inline **`🤖 N GitHub Comment(s) Not Yet Reviewed by AI — Review with AI`** button right above GitHub comments across VS Code (`quasar.triageGithubComments`), Quasar Web (`POST /api/triage-github-comments`), and Flutter Web/Desktop (`main.dart`, `thread_card.dart`).
+  - Updated `--refresh-comments` to also check the live PR `head.sha` (stamping `staleHeadInfo` when newer commits exist) and surfaced the **`⚠️ Outdated Commit (oldSha → newSha) — Click to Update`** banner at the top of **Review Comments & Cart** in VS Code too.
+- **Priority Sorting for Completed Background Reviews (`readySortMode`)**:
+  - Ordered `🟢 Ready to Review` and `🛠️ Your PRs — Action Needed` by transparent priority by default (**`priority_blocking`**: direct review requests → unread/updated → 🔴 blocking findings → most recent; for authored PRs: changes requested → unread → actionable comments), with `🔴 N blocking` / `✅ Clean` badges in the VS Code Inbox sidebar.
+  - Added a **`Ready Reviews Sort`** selector (**`Priority — Blocking First`**, **`Quick Wins — Smallest / Cleanest First`**, or **`Most Recently Updated`**) across VS Code (`quasar.configureInboxWatcher`), Quasar Web (`server.py`), and Flutter Web/Desktop (`inbox_view.dart`).
+- **Pull Latest GitHub Comments & Top-Level Review Comments (0 LLM Tokens)**:
+  - Added `collect_pr_context.py --refresh-comments` (`refresh_github_comments_for_session`) to fetch newly posted GitHub inline review comments, replies, and top-level PR comments/reviews into an already-completed review session without re-running the LLM or overwriting staged/dismissed comments, tour progress, or CliffsNotes.
+  - Surfaced top-level GitHub review summaries (`CHANGES_REQUESTED`, `COMMENTED`, `APPROVED` with body) and human PR discussion comments (`issue_comment`, filtering out noisy CI/CLA bots) as visible `github_existing` threads anchored to `TOP_LEVEL_PR_COMMENTS.md` in both initial reviews and `--refresh-comments` refreshes.
+  - Wired **`Pull Latest GitHub Comments (0 Tokens)`** across VS Code (`quasar.refreshGithubComments` in the **Review Comments & Cart** toolbar, PR header context menu, and Command Palette), Quasar Web (`POST /api/refresh-github-comments` + **`💬 Pull GitHub Comments`** button), and Flutter Web/Desktop (`Pull GitHub Comments` button).
+
+### Fixed
+- **Top-Level Findings Now Re-Checked & Resolved in Incremental Reviews (`collect_pr_context.py`)**:
+  - Fixed `build_incremental_delta_package()` unconditionally dumping all `isTopLevel` / `TOP_LEVEL_PR_COMMENTS.md` findings (such as "add missing tests" or "update untouched doc/skill file") into `carriedUntouchedThreads` instead of `priorFindingsToRecheck`—so incremental reviews now properly re-evaluate and resolve top-level findings whenever new delta commits arrive.
+- **Surface Exact GitHub `403` Reason on Inbox Search (Rate Limit vs. SAML SSO vs. Missing Scopes)**:
+  - Updated `inbox_watcher.py` (`_gh_api_get` / `_format_github_http_error` / `sync_github_queue`) to parse GitHub's JSON `message` and headers (`X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`, `X-GitHub-SSO`, `X-Accepted-OAuth-Scopes`, `X-Accepted-GitHub-Permissions`) instead of surfacing opaque `HTTP Error 403: Forbidden`, increased uncached `/search/issues` pacing (`0.25s` → `1.8s`), collapsed `commenter:`/`mentions:`/`assignee:` into a single `involves:` query (cutting 6 global searches to 4), added `updated:>=<cutoff>` pruning + page-1 cap on passive buckets, and preserved partial results if a later bucket hits a secondary rate limit.
+  - Distinguished transient `rate_limit` errors (shows reset countdown without prompting for a new key) from `github_auth_403` errors (shows exact SAML SSO / permission / policy fix + token prompt) across VS Code (`extension.js`), Quasar Web (`server.py`), and Flutter (`quasar_models.dart`).
+
 ## [1.8.2] - 2026-12-01
 
 ### Changed
